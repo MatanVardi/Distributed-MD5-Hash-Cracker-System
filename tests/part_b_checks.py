@@ -299,7 +299,7 @@ def jobs_in(log_path, kind):
 
 
 def check_part_a_flow():
-    server, port, log = helpers.start_server(search_start=1010100000, search_end=1010102000, chunk_size=1000)
+    server, port, log = helpers.start_server(target_hash="3fd5c2a0df1ce9dc01f0698adc57c72b", search_start=1010100000, search_end=1010102000, chunk_size=1000)
     client, client_log = helpers.start_client(port, "vector")
     code = client.wait(timeout=120)
     server.terminate()

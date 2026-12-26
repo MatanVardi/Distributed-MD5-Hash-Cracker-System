@@ -20,19 +20,49 @@ def free_port():
     return port
 
 
-def start_server(**kwargs):
-    port = kwargs.setdefault("port", free_port())
-    log_path = os.path.join(TMP, f"server_{port}.log")
-    code = f"import sys; sys.path.insert(0, {ROOT!r}); import server; server.Server(**{kwargs!r}).run()"
-    log = open(log_path, "w", encoding="utf-8")
-    proc = subprocess.Popen([sys.executable, "-u", "-c", code], stdout=log, stderr=subprocess.STDOUT, cwd=ROOT)
-    for _ in range(50):
+BASE_CONFIG = {
+    "host": "127.0.0.1",
+    "admin_port": 0,
+    "target_hash": "0" * 32,
+    "search_start": 1000000000,
+    "search_end": 9999999999,
+    "chunk_size": 100000,
+    "lease_seconds": 60,
+}
+
+
+def make_config(**overrides):
+    config = dict(BASE_CONFIG, **overrides)
+    config.setdefault("port", free_port())
+    config.setdefault("db_path", os.path.join(TMP, f"test_{config['port']}.db"))
+    path = os.path.join(TMP, f"config_{config['port']}.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(config, f)
+    return config, path
+
+
+def wait_for_port(port):
+    for _ in range(100):
         try:
             socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
-            break
+            return
         except OSError:
             time.sleep(0.1)
-    return proc, port, log_path
+
+
+def start_server_from(config_path, port, log_name=None):
+    log_path = os.path.join(TMP, log_name or f"server_{port}.log")
+    log = open(log_path, "a", encoding="utf-8")
+    proc = subprocess.Popen([sys.executable, "-u", "server.py", config_path],
+                            stdout=log, stderr=subprocess.STDOUT, cwd=ROOT)
+    wait_for_port(port)
+    return proc, log_path
+
+
+def start_server(**overrides):
+    config, path = make_config(**overrides)
+    proc, log_path = start_server_from(path, config["port"])
+    return proc, config["port"], log_path
 
 
 def start_client(port, name, max_jobs=None):

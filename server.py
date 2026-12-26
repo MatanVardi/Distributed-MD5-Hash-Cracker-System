@@ -1,39 +1,40 @@
 import socket
+import sys
 import threading
 import time
 
 import protocol as p
+from common.config import load_config
 from common.log import describe, log
 from job_manager import JobManager
 
-TARGET_HASH = "3fd5c2a0df1ce9dc01f0698adc57c72b"
-SEARCH_START = 1000000000
-SEARCH_END = 9999999999
-CHUNK_SIZE = 100000
-LEASE_SECONDS = 60
+DEFAULT_CONFIG = "server_config.json"
 REAPER_SECONDS = 1
 RETRY_AFTER_MS = 1000
-PORT = p.DEFAULT_PORT
 SERVER_NAME = "md5_server"
 
 
+def local_ips():
+    try:
+        addresses = socket.gethostbyname_ex(socket.gethostname())[2]
+    except OSError:
+        addresses = []
+    return [ip for ip in addresses if not ip.startswith("127.")] or ["127.0.0.1"]
+
+
 class Server:
-    def __init__(
-        self,
-        target_hash=TARGET_HASH,
-        search_start=SEARCH_START,
-        search_end=SEARCH_END,
-        chunk_size=CHUNK_SIZE,
-        lease_seconds=LEASE_SECONDS,
-        port=PORT,
-    ):
+    def __init__(self, config):
         self.name = SERVER_NAME
         self.algorithm = "md5"
-        self.target_hash = target_hash
-        self.lease_seconds = lease_seconds
-        self.port = port
+        self.target_hash = config["target_hash"]
+        self.lease_seconds = config["lease_seconds"]
+        self.host = config["host"]
+        self.port = config["port"]
 
-        self.jobs = JobManager(target_hash, search_start, search_end, chunk_size, lease_seconds)
+        self.jobs = JobManager(
+            config["target_hash"], config["search_start"], config["search_end"],
+            config["chunk_size"], config["lease_seconds"],
+        )
 
         self.connections = {}
         self.connections_lock = threading.Lock()
@@ -155,9 +156,11 @@ class Server:
     def run(self):
         server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server_socket.bind(("0.0.0.0", self.port))
+        server_socket.bind((self.host, self.port))
         server_socket.listen()
-        log("Server is listening")
+        log(f"Server is listening on {self.host}:{self.port}")
+        for ip in local_ips():
+            log(f"Clients can connect to: {ip} {self.port}")
         threading.Thread(target=self.reaper, daemon=True).start()
 
         while True:
@@ -172,4 +175,4 @@ class Server:
 
 
 if __name__ == "__main__":
-    Server().run()
+    Server(load_config(sys.argv[1] if len(sys.argv) > 1 else DEFAULT_CONFIG)).run()

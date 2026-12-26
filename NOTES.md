@@ -140,3 +140,17 @@
 - הודעת HELLO בגרסה 1 קיבלה `ERROR UNSUPPORTED_VERSION`.
 - כל 17 בדיקות חלק ב עברו שוב, הפעם עם פרוטוקול גרסה 2.
 - חיפוש בקוד: מחוץ ל־`protocol.py` אין `recv`,‏ `sendall`,‏ `json.dumps` או `json.loads`. (‏`self.send` בשרת ובלקוח היא פונקציה שלנו, שקוראת ל־`make_message` ול־`Connection.send_message`.)
+
+## שלב C2: קובץ קונפיגורציה
+
+**מה נבנה:**
+- `server_config.json`: בדיוק המפתחות של סעיף ג2: ‏host,‏ port,‏ admin_port,‏ db_path,‏ target_hash,‏ search_start,‏ search_end,‏ chunk_size,‏ lease_seconds.
+- `common/config.py`, `load_config`: קורא את הקובץ עם `json.load` (מותר, כי זה קובץ הגדרות ולא הודעת פרוטוקול). הוא בודק שכל מפתח קיים ומהטיפוס הנכון, ושהטווח, ‏chunk_size ו־lease_seconds הגיוניים. אחרת הוא נכשל עם הודעה ברורה. ‏`admin_web.py` ישתמש באותה פונקציה.
+- `server.py`: ‏`Server(config)` לוקח את כל הערכים מהקונפיגורציה, ואין בקוד חתימה, טווח, פורט, כתובת, גודל משימה או lease. אפשר לתת קובץ אחר: `python server.py my_config.json`.
+- `local_ips` ב־`server.py`: בעלייה השרת מדפיס את כתובות ה־IP של המחשב ואת הפורט, כדי שאפשר יהיה לכתוב אותן על הלוח.
+
+**בדיקות:**
+- קובץ בלי `lease_seconds` ועם `"port": "x"` נדחה: `'port' is missing or is not int`.
+- בעלייה הודפס: `Clients can connect to: 192.168.1.221 54009`.
+- בדיקות חלק ב (`part_a`,‏ `three`,‏ `silent`,‏ `stop`) עברו, כשכל שרת עולה מקובץ קונפיגורציה זמני.
+- חיפוש בקוד: אין חתימה, טווח, פורט או קובץ מסד כתובים ב־`server.py`,‏ `client.py` או `job_manager.py`. בלקוח יש רק ברירת מחדל ללחיצה על Enter (‏127.0.0.1 ו־50505), כמו שהמפרט מתיר.
