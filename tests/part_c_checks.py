@@ -20,6 +20,7 @@ RESULTS = []
 
 def report(name, ok, detail=""):
     RESULTS.append((name, ok))
+    ok = bool(ok)
     print(f"{'PASS' if ok else 'FAIL'}  {name}  {detail}")
 
 
@@ -188,7 +189,177 @@ def check_trace_real_sql():
            ours[:2] == ["BEGIN IMMEDIATE", "SELECT job_id"])
 
 
+def db_rows(db_path, sql, *params):
+    import sqlite3
+    conn = sqlite3.connect(db_path, timeout=5)
+    try:
+        return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+
+def hello_only(port, name="anon"):
+    return helpers.raw_client(port, name, login=False)
+
+
+def check_register_and_login():
+    server, port, log = helpers.start_server()
+    db_path = os.path.join(helpers.TMP, f"test_{port}.db")
+    sock, send, recv = hello_only(port)
+    got = {}
+    send({"type": "REQUEST_WORK"})
+    got["work before login"] = recv().get("code")
+    for label, username, password in [("register", "dana_7", "secret1"), ("same name again", "dana_7", "other99"),
+                                      ("short name", "ab", "secret1"), ("bad characters", "dana 7!", "secret1"),
+                                      ("injection as name", "' OR 1=1 --", "secret1"), ("weak password", "noam_1", "12345")]:
+        send({"type": "REGISTER", "username": username, "password": password})
+        reply = recv()
+        got[label] = reply["type"] if reply["type"] != "ERROR" else reply["code"]
+    send({"type": "LOGIN", "username": "dana_7", "password": "wrong!!"})
+    wrong_password = recv()
+    send({"type": "LOGIN", "username": "nobody_here", "password": "secret1"})
+    unknown_user = recv()
+    got["wrong password"] = wrong_password.get("code")
+    got["unknown user"] = unknown_user.get("code")
+    send({"type": "LOGIN", "username": "dana_7", "password": "secret1"})
+    got["login"] = recv()["type"]
+    session_row = db_rows(db_path, "SELECT ip, port, client_name, processes, disconnected_at FROM sessions")
+    last_login = db_rows(db_path, "SELECT last_login_at FROM users WHERE is_admin = 0")[0][0]
+    sock.close()
+    time.sleep(0.5)
+    closed = db_rows(db_path, "SELECT disconnected_at FROM sessions")[0][0]
+    server.terminate()
+    expected = {"work before login": "NOT_LOGGED_IN", "register": "REGISTERED", "same name again": "USERNAME_TAKEN",
+                "short name": "INVALID_USERNAME", "bad characters": "INVALID_USERNAME",
+                "injection as name": "INVALID_USERNAME", "weak password": "WEAK_PASSWORD",
+                "wrong password": "BAD_LOGIN", "unknown user": "BAD_LOGIN", "login": "LOGIN_OK"}
+    for key in expected:
+        print(f"   {key:20} -> {got[key]}")
+    report("register, login and their errors give the codes from the spec", got == expected)
+    report("wrong password and unknown user get exactly the same reply",
+           wrong_password == unknown_user, f"{wrong_password}")
+    ok = (len(session_row) == 1 and session_row[0][0] == "127.0.0.1" and session_row[0][2] == "anon"
+          and session_row[0][3] == 1 and session_row[0][4] is None and last_login and closed)
+    report("LOGIN writes a sessions row (ip, port, client_name, processes) and last_login_at; disconnect fills disconnected_at",
+           ok, f"row {session_row}, disconnected_at set: {closed is not None}")
+
+
+def check_blocked_login():
+    server, port, log = helpers.start_server()
+    db_path = os.path.join(helpers.TMP, f"test_{port}.db")
+    sock, send, recv = helpers.raw_client(port, "victim")
+    sock.close()
+    time.sleep(0.3)
+    import sqlite3
+    conn = sqlite3.connect(db_path, timeout=5)
+    conn.execute("UPDATE users SET is_blocked = 1 WHERE username_hash = ?",
+                 (__import__("hashlib").md5(b"user_victim").hexdigest(),))
+    conn.commit()
+    conn.close()
+    before = db_rows(db_path, "SELECT COUNT(*) FROM sessions")[0][0]
+    sock, send, recv = hello_only(port, "victim")
+    send({"type": "LOGIN", "username": "user_victim", "password": "secret1"})
+    reply = recv()
+    send({"type": "LOGIN", "username": "user_victim", "password": "wrong!!"})
+    wrong = recv()
+    after = db_rows(db_path, "SELECT COUNT(*) FROM sessions")[0][0]
+    sock.close()
+    server.terminate()
+    report("a blocked user gets BLOCKED and no new sessions row (a wrong password still gets BAD_LOGIN)",
+           reply.get("code") == "BLOCKED" and after == before and wrong.get("code") == "BAD_LOGIN",
+           f"reply {reply.get('code')}, sessions {before} -> {after}, wrong password -> {wrong.get('code')}")
+
+
+def check_version_and_order():
+    server, port, log = helpers.start_server()
+    import socket as socket_module
+    sock = socket_module.create_connection(("127.0.0.1", port))
+    sock.sendall(b'{"version":1,"type":"HELLO","client_name":"old","processes":1}\n')
+    old = sock.recv(4096)
+    sock.close()
+    sock = socket_module.create_connection(("127.0.0.1", port))
+    sock.sendall(b'{"version":2,"type":"LOGIN","username":"dana_7","password":"secret1"}\n')
+    first = sock.recv(4096)
+    closed = sock.recv(4096)
+    sock.close()
+    server.terminate()
+    report("version 1 gets UNSUPPORTED_VERSION; LOGIN before HELLO gets ERROR and the connection is closed",
+           b"UNSUPPORTED_VERSION" in old and b"HELLO must be the first message" in first and closed == b"",
+           f"{old.strip()[:60]}...")
+
+
+def check_five_threads_register():
+    server, port, log = helpers.start_server()
+    replies = []
+    barrier = threading.Barrier(5)
+
+    def worker(i):
+        sock, send, recv = hello_only(port, f"t{i}")
+        barrier.wait()
+        send({"type": "REGISTER", "username": "same_name", "password": f"secret{i}x"})
+        reply = recv()
+        replies.append(reply["type"] if reply["type"] != "ERROR" else reply["code"])
+        sock.close()
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    server.terminate()
+    report("five threads register the same name at once: exactly one succeeds",
+           sorted(replies) == ["REGISTERED"] + ["USERNAME_TAKEN"] * 4, f"{sorted(replies)}")
+
+
+def check_no_readable_secrets():
+    server, port, log = helpers.start_server()
+    db_path = os.path.join(helpers.TMP, f"test_{port}.db")
+    secret = "Same_Pass_42"
+    for name in ("alice_secret", "bob_secret"):
+        sock, send, recv = hello_only(port, "display_name")
+        send({"type": "REGISTER", "username": name, "password": secret})
+        recv()
+        send({"type": "LOGIN", "username": name, "password": secret})
+        recv()
+        sock.close()
+    time.sleep(0.5)
+    server.terminate()
+    time.sleep(0.5)
+    rows = db_rows(db_path, "SELECT username_hash, salt, password_hash FROM users")
+    data = b""
+    for suffix in ("", "-wal", "-shm"):
+        if os.path.exists(db_path + suffix):
+            data += open(db_path + suffix, "rb").read()
+    log_text = open(log, encoding="utf-8").read()
+    leaked = [w for w in ("alice_secret", "bob_secret", secret) if w.encode() in data or w in log_text]
+    report("same password, different salt and password_hash; no username or password in the db files or server log",
+           len(rows) == 2 and rows[0][1] != rows[1][1] and rows[0][2] != rows[1][2] and not leaked,
+           f"hashes {rows[0][2][:8]}... and {rows[1][2][:8]}..., leaked: {leaked}")
+
+
+def check_create_admin():
+    config, path = helpers.make_config()
+    import create_admin
+    import contextlib
+    import io
+    answers = iter(["root_admin"])
+    secrets = iter(["admin_pw1", "admin_pw1"])
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = create_admin.main(["create_admin.py", path], ask=lambda _: next(answers), ask_secret=lambda _: next(secrets))
+    rows = db_rows(config["db_path"], "SELECT is_admin FROM users")
+    source = open(os.path.join(helpers.ROOT, "create_admin.py"), encoding="utf-8").read()
+    report("create_admin.py makes a user with is_admin = 1 and reads the password with getpass",
+           code == 0 and rows == [(1,)] and "ask_secret=getpass.getpass" in source, f"{out.getvalue().strip()} rows {rows}")
+
+
 CHECKS = {
+    "register": check_register_and_login,
+    "blocked_login": check_blocked_login,
+    "version": check_version_and_order,
+    "five": check_five_threads_register,
+    "secrets": check_no_readable_secrets,
+    "create_admin": check_create_admin,
     "trace": check_trace_real_sql,
     "ddl": check_ddl,
     "pragmas": check_pragmas,

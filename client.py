@@ -1,3 +1,4 @@
+import getpass
 import hashlib
 import multiprocessing
 import os
@@ -80,9 +81,12 @@ def search_parallel(pool, start, end, target_hash, processes):
 
 
 class Client:
-    def __init__(self, host, port, pool, stop_event, results):
+    def __init__(self, host, port, pool, stop_event, results, username, password, register):
         self.host = host
         self.port = port
+        self.username = username
+        self.password = password
+        self.register = register
         self.pool = pool
         self.stop_event = stop_event
         self.results = results
@@ -192,6 +196,21 @@ class Client:
         if reply is None or reply["type"] == "ERROR":
             return
 
+        if self.register:
+            self.send(p.REGISTER, username=self.username, password=self.password)
+            reply = self.wait_for(["REGISTERED"])
+            if reply is None or reply["type"] == "ERROR":
+                print(f"Registration failed: {reply['code'] if reply else 'no reply'}")
+                return
+            print("Registered.")
+
+        self.send(p.LOGIN, username=self.username, password=self.password)
+        reply = self.wait_for(["LOGIN_OK"])
+        if reply is None or reply["type"] == "ERROR":
+            print(f"Login failed: {reply['code'] if reply else 'no reply'}")
+            return
+        print("Logged in.")
+
         jobs_done = 0
         while MAX_JOBS is None or jobs_done < MAX_JOBS:
             self.send(p.REQUEST_WORK)
@@ -217,23 +236,31 @@ class Client:
                 break
 
 
-def ask_address(argv):
+def ask_address(argv, ask=input):
     if len(argv) >= 3:
         return argv[1], int(argv[2])
-    host = input(f"Server IP [{DEFAULT_HOST}]: ").strip() or DEFAULT_HOST
-    port_text = input(f"Server port [{p.DEFAULT_PORT}]: ").strip()
+    host = ask(f"Server IP [{DEFAULT_HOST}]: ").strip() or DEFAULT_HOST
+    port_text = ask(f"Server port [{p.DEFAULT_PORT}]: ").strip()
     port = int(port_text) if port_text else p.DEFAULT_PORT
     return host, port
 
 
-def main(argv):
-    host, port = ask_address(argv)
+def ask_credentials(ask=input, ask_secret=getpass.getpass):
+    register = ask("Register a new user? [y/N]: ").strip().lower() == "y"
+    username = ask("Username: ").strip()
+    password = ask_secret("Password: ")
+    return username, password, register
+
+
+def main(argv, ask=input, ask_secret=getpass.getpass):
+    host, port = ask_address(argv, ask)
+    username, password, register = ask_credentials(ask, ask_secret)
 
     stop_event = multiprocessing.Event()
     results = multiprocessing.Queue()
     pool = multiprocessing.Pool(PROCESSES, initializer=init_worker, initargs=(stop_event, results))
     try:
-        Client(host, port, pool, stop_event, results).run()
+        Client(host, port, pool, stop_event, results, username, password, register).run()
     finally:
         pool.close()
         pool.join()

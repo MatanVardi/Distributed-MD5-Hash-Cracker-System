@@ -185,3 +185,31 @@
 **תקלות אמיתיות (בבדיקות, לא בקוד):**
 1. הבדיקה של יומן ה־SQL נכשלה, כי השורה הראשונה הייתה `BEGIN (implicit)`. בדקנו ומצאנו שזו שורת יומן של SQLAlchemy, שלא נשלחת למסד. השורה שאחריה הייתה `BEGIN IMMEDIATE`. כדי לוודא, הוספנו את בדיקת `trace`, שמראה את ה־SQL האמיתי דרך `set_trace_callback`.
 2. בדיקת שני הכותבים נכשלה, ונראה כאילו השני לא חיכה (0.30 שניות). הסיבה: רשמנו את הזמן מיד אחרי `s.begin()`, אבל SQLAlchemy פותח את החיבור ושולח `BEGIN` רק בשאילתה הראשונה. אחרי שהזזנו את מדידת הזמן אחרי השאילתה, השני חיכה 1.59 שניות.
+
+## שלב C4: הרשמה והתחברות
+
+**מה נבנה:**
+- `common/passwords.py`:
+  - `md5_hex(text)`: גיבוב MD5. ‏`username_hash = md5_hex(username)`, בלי מלח, כדי שאפשר יהיה לחפש לפיו (`WHERE username_hash = ?`).
+  - `new_password_hash`: מלח אקראי `os.urandom(16).hex()` לכל משתמש, ו־`password_hash = md5_hex(salt + password)`.
+  - `password_matches`: משווה עם `hmac.compare_digest`, השוואה שלוקחת תמיד אותו זמן.
+  - `valid_username`: ‏3–20 אותיות אנגליות, ספרות או `_`. ‏`valid_password`: לפחות 6 תווים.
+- `user_manager.py`, המחלקה `UserManager`:
+  - `register`: מכניסה ישר את השורה ולא בודקת קודם אם השם פנוי. אם השם כבר קיים, ה־UNIQUE של `username_hash` דוחה את השורה, ואנחנו תופסים `IntegrityError` ומחזירים USERNAME_TAKEN. אם היינו בודקים קודם, שני לקוחות היו יכולים לשמוע "פנוי" באותו רגע, ושניהם היו נרשמים.
+  - `login`: בתוך טרנזקציה אחת. משתמש שלא קיים, או סיסמה שגויה, מחזירים את אותו BAD_LOGIN, כדי לא לגלות לפורץ איזה שמות קיימים. משתמש חסום מקבל BLOCKED, ולא נוצרת שורה ב־sessions. התחברות מוצלחת יוצרת שורה ב־sessions עם ה־IP, הפורט, ‏`client_name` ו־`processes` מה־HELLO, ומעדכנת `last_login_at`. ‏BLOCKED נבדק רק אחרי שהסיסמה נכונה, כך שמי שלא יודע את הסיסמה לא מגלה שהמשתמש חסום.
+  - `close_session`: ממלאת `disconnected_at`. ‏`close_open_sessions`: בעליית השרת סוגרת חיבורים שנשארו פתוחים מהריצה הקודמת.
+  - `admin_id`: בודקת מנהל באותה דרך בדיוק, בשביל Flask.
+- `server.py`: ‏`state` לכל חיבור, עם `hello` ו־`session_id`. ‏REGISTER ו־LOGIN מותרים רק אחרי HELLO. ‏REQUEST_WORK,‏ PROGRESS,‏ DONE ו־FOUND לפני LOGIN_OK מקבלים NOT_LOGGED_IN. מילון החיבורים הוא עכשיו `{session_id: Connection}`, ו־JobManager מקבל `session_id` כבעלים של משימה.
+- `create_admin.py`: שואל שם, ושואל סיסמה פעמיים עם `getpass`, כך שהסיסמה לא מוצגת. הוא יוצר משתמש עם `is_admin = 1`. אין דרך להירשם כמנהל דרך הפרוטוקול.
+- `client.py`: הוספנו שאלה אם להירשם, שם משתמש, וסיסמה עם `getpass`. הלקוח שולח REGISTER (אם ביקשו) ו־LOGIN לפני REQUEST_WORK. בשלב C6 נעביר את זה למחלקה בלי `print`.
+
+**בדיקות (`tests/part_c_checks.py`):**
+- `register`: עבודה לפני התחברות נתנה NOT_LOGGED_IN. הרשמה נתנה REGISTERED, ואותו שם שוב נתן USERNAME_TAKEN. שם קצר, שם עם תווים אסורים ו־`' OR 1=1 --` נתנו INVALID_USERNAME, וסיסמה של 5 תווים נתנה WEAK_PASSWORD. סיסמה שגויה ושם שלא קיים קיבלו תשובה זהה לגמרי (BAD_LOGIN). אחרי LOGIN נוצרה שורה ב־sessions, ובניתוק התמלא `disconnected_at`.
+- `blocked_login`: משתמש חסום קיבל BLOCKED, ומספר השורות ב־sessions לא השתנה.
+- `version`: גרסה 1 קיבלה UNSUPPORTED_VERSION. ‏LOGIN לפני HELLO קיבל ERROR, והחיבור נסגר.
+- `five`: חמישה Threads נרשמו עם אותו שם באותו רגע (Barrier). אחד קיבל REGISTERED וארבעה קיבלו USERNAME_TAKEN.
+- `secrets`: שני משתמשים עם אותה סיסמה קיבלו מלח שונה ו־password_hash שונה. השם והסיסמה לא נמצאים בקבצי המסד (כולל `-wal`) ולא בלוג השרת.
+- `create_admin`: נוצרה שורה עם `is_admin = 1`.
+- כל בדיקות חלק ב עברו שוב, עם לקוחות שנרשמים ומתחברים.
+
+**תקלה אמיתית (בבדיקה):** בדיקת `secrets` מצאה את "alice_secret" בלוג ובמסד. בדקנו בלוג וראינו שזה ה־`client_name` מה־HELLO, כי בבדיקה נתנו לשם התצוגה ולשם המשתמש אותו ערך. שם התצוגה גלוי לפי המפרט: הוא נשמר ב־sessions כדי שהמנהל ידע מי זה. תיקנו את הבדיקה, כך שתשתמש בשם תצוגה אחר.

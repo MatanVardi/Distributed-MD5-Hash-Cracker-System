@@ -65,10 +65,16 @@ def start_server(**overrides):
     return proc, config["port"], log_path
 
 
-def start_client(port, name, max_jobs=None):
+def start_client(port, name, max_jobs=None, username=None, password="secret1", register=True):
     log_path = os.path.join(TMP, f"client_{name}_{port}.log")
     log = open(log_path, "w", encoding="utf-8")
-    code = f"import client; client.MAX_JOBS = {max_jobs!r}; client.main(['client.py', '127.0.0.1', '{port}'])"
+    username = username or f"user_{name}"
+    answers = ["y" if register else "n", username]
+    code = (
+        f"import client; client.MAX_JOBS = {max_jobs!r}; answers = {answers!r}; "
+        f"client.main(['client.py', '127.0.0.1', '{port}'], "
+        f"ask=lambda prompt: answers.pop(0), ask_secret=lambda prompt: {password!r})"
+    )
     proc = subprocess.Popen([sys.executable, "-u", "-c", code], stdout=log, stderr=subprocess.STDOUT, cwd=ROOT)
     return proc, log_path
 
@@ -124,10 +130,10 @@ def pid_alive(pid):
 def server_events(log_path):
     events = []
     for line in open(log_path, encoding="utf-8", errors="replace"):
-        m = re.match(r"\[(\d+)\] (->|<-) (\{.*\})\s*$", line)
+        m = re.match(r"\[(?:session )?(\d+)\] (->|<-) (\{.*\})\s*$", line)
         if m:
             events.append((int(m.group(1)), m.group(2), ast.literal_eval(m.group(3))))
-        m = re.match(r"\[(\d+)\] (released|expired) (job-\d+)", line)
+        m = re.match(r"\[(?:session )?(\d+)\] (released|expired) (job-\d+)", line)
         if m:
             events.append((int(m.group(1)), m.group(2), {"job_id": m.group(3)}))
     return events
@@ -160,7 +166,7 @@ def check_assignments(events, search_start, search_end):
     return problems, len(ranges)
 
 
-def raw_client(port, name="raw"):
+def raw_client(port, name="raw", login=True, password="secret1"):
     sock = socket.create_connection(("127.0.0.1", port))
     buf = [b""]
 
@@ -179,4 +185,11 @@ def raw_client(port, name="raw"):
 
     send({"type": "HELLO", "client_name": name, "processes": 1})
     recv()
+    if login:
+        username = f"user_{name}"
+        send({"type": "REGISTER", "username": username, "password": password})
+        recv()
+        send({"type": "LOGIN", "username": username, "password": password})
+        reply = recv()
+        assert reply["type"] == "LOGIN_OK", reply
     return sock, send, recv
