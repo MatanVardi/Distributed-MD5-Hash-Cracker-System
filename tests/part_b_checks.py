@@ -1,3 +1,5 @@
+import hashlib
+import json
 import sys
 import threading
 import time
@@ -183,7 +185,75 @@ def check_client_handles_wait():
            f"WAIT received {text.count(chr(34) + 'type' + chr(34) + ':' + chr(34) + 'WAIT')} times, then WORK, DONE, NO_MORE_WORK, exit {code}")
 
 
+def check_stop_for_everyone():
+    number = 1000000005
+    target = hashlib.md5(str(number).encode()).hexdigest()
+    server, port, log = helpers.start_server(target_hash=target)
+    clients = [helpers.raw_client(port, n) for n in ("a", "b", "c")]
+    for sock, send, recv in clients:
+        send({"type": "REQUEST_WORK"})
+        recv()
+    first = clients[0]
+    first[1]({"type": "FOUND", "job_id": "job-000001", "number": number, "calculated_hash": target})
+    got = [recv() for sock, send, recv in clients]
+    late, send_l, recv_l = helpers.raw_client(port, "late")
+    send_l({"type": "REQUEST_WORK"})
+    late_reply = recv_l()
+    for sock, send, recv in clients:
+        sock.close()
+    late.close()
+    server.terminate()
+    report("FOUND: every connected client gets STOP, later REQUEST_WORK gets STOP",
+           all(m["type"] == "STOP" and m["number"] == number for m in got) and late_reply["type"] == "STOP",
+           f"{[m['type'] for m in got]}, late client got {late_reply['type']}")
+
+
+class SlowSocket:
+    def __init__(self):
+        self.out = bytearray()
+
+    def sendall(self, data):
+        for i in range(0, len(data), 50):
+            self.out += data[i:i + 50]
+            time.sleep(0)
+
+
+def mixed_lines(conn, sock):
+    def sender(tag):
+        for _ in range(40):
+            conn.send({"version": 1, "type": "ERROR", "code": tag, "message": "x" * 500})
+    threads = [threading.Thread(target=sender, args=(t,)) for t in "AB"]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    bad = 0
+    for line in bytes(sock.out).split(b"\n")[:-1]:
+        try:
+            json.loads(line)
+        except ValueError:
+            bad += 1
+    return bad
+
+
+def check_send_lock():
+    import message_protocol
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()):
+        sock = SlowSocket()
+        with_lock = mixed_lines(message_protocol.Connection(sock), sock)
+        sock = SlowSocket()
+        conn = message_protocol.Connection(sock)
+        conn.send_lock = contextlib.nullcontext()
+        without_lock = mixed_lines(conn, sock)
+    report("two threads send on one connection: send_lock keeps messages whole",
+           with_lock == 0, f"broken lines with lock: {with_lock}, without lock (demo): {without_lock}")
+
+
 CHECKS = {
+    "stop": check_stop_for_everyone,
+    "send_lock": check_send_lock,
     "wait": check_wait_and_end,
     "client_wait": check_client_handles_wait,
     "lock": check_lock_many_threads,

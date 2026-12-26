@@ -121,16 +121,28 @@ class Server:
         result = "UNKNOWN_JOB" if job_id is None else self.jobs.found(job_id, conn_id, number)
 
         if result == "OK":
-            conn.send(message_protocol.stop(number))
+            message_protocol.log(f"{conn.name} found {number}, sending STOP to everyone")
+            self.broadcast_stop(number)
         elif result == "UNKNOWN_JOB":
             conn.send(message_protocol.error("UNKNOWN_JOB", "No such job"))
         else:
             conn.send(message_protocol.error("INVALID_RESULT", f"{number} is not the answer"))
 
+    def broadcast_stop(self, number):
+        with self.connections_lock:
+            targets = list(self.connections.values())
+        for target in targets:
+            try:
+                target.send(message_protocol.stop(number))
+            except OSError:
+                pass
+
     def handle_client(self, conn, conn_id):
         try:
             self.serve_client(conn, conn_id)
         finally:
+            with self.connections_lock:
+                self.connections.pop(conn_id, None)
             for job_id in self.jobs.release(conn_id):
                 message_protocol.log(f"{conn.name} released {format_job_id(job_id)}")
             conn.close()
@@ -190,7 +202,8 @@ class Server:
             with self.connections_lock:
                 conn_id = self.next_conn_id
                 self.next_conn_id += 1
-            conn = message_protocol.Connection(client_socket, f"[{conn_id}]")
+                conn = message_protocol.Connection(client_socket, f"[{conn_id}]")
+                self.connections[conn_id] = conn
             message_protocol.log(f"\n{conn.name} Client connected from {client_address}")
             threading.Thread(target=self.handle_client, args=(conn, conn_id), daemon=True).start()
 

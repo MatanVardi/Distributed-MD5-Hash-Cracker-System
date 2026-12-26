@@ -101,11 +101,13 @@ class Connection:
         self.sock = sock
         self.name = name
         self.buffer = b""
+        self.send_lock = threading.Lock()
 
     def send(self, message):
         data = json.dumps(message, separators=(",", ":")) + "\n"
-        log(f"{self.name} -> {data.strip()}")
-        self.sock.sendall(data.encode("utf-8"))
+        with self.send_lock:
+            log(f"{self.name} -> {data.strip()}")
+            self.sock.sendall(data.encode("utf-8"))
 
     def receive_line(self):
         while b"\n" not in self.buffer:
