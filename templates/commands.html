@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Change chunk size</h2>
+<form method="post" action="{{ url_for('add_command') }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="command" value="SET_CHUNK_SIZE">
+  <input name="argument" type="number" min="1" required>
+  <button>Send</button>
+</form>
+<h2>Commands</h2>
+<table>
+  <tr><th>id</th><th>command</th><th>argument</th><th>by</th><th>created</th><th>status</th><th>done</th><th>result</th></tr>
+  {% for c in rows %}
+  <tr>
+    <td>{{ c.command_id }}</td><td>{{ c.command }}</td><td>{{ c.argument }}</td><td>{{ c.created_by }}</td>
+    <td>{{ c.created_at|when }}</td><td>{{ c.status }}</td><td>{{ c.done_at|when }}</td><td>{{ c.result or "" }}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="8">No commands yet.</td></tr>
+  {% endfor %}
+</table>
+{% endblock %}

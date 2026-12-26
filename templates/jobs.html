@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Jobs</h2>
+<form method="get">
+  <label>Status
+    <select name="status" onchange="this.form.submit()">
+      <option value="">all</option>
+      {% for s in statuses %}<option value="{{ s }}" {% if s == status %}selected{% endif %}>{{ s }}</option>{% endfor %}
+    </select>
+  </label>
+  <noscript><button>Filter</button></noscript>
+</form>
+<p>{{ total }} jobs{% if total > limit %}, showing the first {{ limit }} by range{% endif %}.</p>
+<table>
+  <tr><th>job_id</th><th>range_start</th><th>range_end</th><th>status</th><th>session</th><th>attempts</th>
+      <th>assigned</th><th>lease until</th><th>finished</th><th>found</th></tr>
+  {% for job in rows %}
+  <tr>
+    <td>job-{{ "%06d"|format(job.job_id) }}</td><td>{{ job.range_start }}</td><td>{{ job.range_end }}</td>
+    <td>{{ job.status }}</td><td>{{ job.session_id or "" }}</td><td>{{ job.attempts }}</td>
+    <td>{{ job.assigned_at|when }}</td><td>{{ job.lease_until|when }}</td><td>{{ job.finished_at|when }}</td>
+    <td>{{ job.found_number or "" }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}

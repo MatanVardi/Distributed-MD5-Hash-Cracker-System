@@ -1,206 +1,285 @@
-import hashlib
-import json
 import socket
+import sys
+import threading
+import time
 
-import message_protocol
+from sqlalchemy import select, update
 
-TARGET_HASH = "3fd5c2a0df1ce9dc01f0698adc57c72b"
-SEARCH_START = 1000000000
-SEARCH_END = 9999999999
-CHUNK_SIZE = 100000
-PORT = message_protocol.DEFAULT_PORT
+import protocol as p
+from common.config import load_config
+from common.db import Database
+from common.log import describe, log
+from job_manager import ChunkSizeError, JobManager
+from models import Command
+from user_manager import UserManager
+
+DEFAULT_CONFIG = "server_config.json"
+REAPER_SECONDS = 1
+COMMAND_SECONDS = 1
+RETRY_AFTER_MS = 1000
 SERVER_NAME = "md5_server"
+NEEDS_LOGIN = (p.REQUEST_WORK, p.PROGRESS, p.DONE, p.FOUND)
 
-FIELDS = {
-    "HELLO": {"client_name": str, "processes": int},
-    "REQUEST_WORK": {},
-    "DONE": {"job_id": str, "checked": int},
-    "FOUND": {"job_id": str, "number": int, "calculated_hash": str},
-}
+
+def local_ips():
+    try:
+        addresses = socket.gethostbyname_ex(socket.gethostname())[2]
+    except OSError:
+        addresses = []
+    return [ip for ip in addresses if not ip.startswith("127.")] or ["127.0.0.1"]
 
 
 class Server:
-    def __init__(self):
-
+    def __init__(self, config):
         self.name = SERVER_NAME
         self.algorithm = "md5"
-        self.target_hash = TARGET_HASH
+        self.target_hash = config["target_hash"]
+        self.lease_seconds = config["lease_seconds"]
+        self.host = config["host"]
+        self.port = config["port"]
 
-        self.range_end = SEARCH_END
-        self.range_start = SEARCH_START
-        self.chunk_size = CHUNK_SIZE
-        self.lease_seconds = 60
-
-        self.jobs = {}
-        self.next_job_id = 1
-        self.found = None
-
-        self.buffer = b""
-
-    def send_message(self, sock, message):
-        data = json.dumps(message, separators=(",", ":")) + "\n"
-        print(f"  -> {data.strip()}")
-        sock.sendall(data.encode("utf-8"))
-
-    def receive_message(self, sock):
-        while b"\n" not in self.buffer:
-            if len(self.buffer) >= message_protocol.MAX_MESSAGE_SIZE:
-                line = self.buffer
-                self.buffer = b""
-                return line
-            try:
-                data = sock.recv(4096)
-            except OSError:
-                return None
-            if not data:
-                return None
-            self.buffer += data
-
-        line, _, self.buffer = self.buffer.partition(b"\n")
-        print(f"  <- {line.decode('utf-8', errors='replace')}")
-        return line
-
-    def check_message(self, line):
-        if len(line) + 1 > message_protocol.MAX_MESSAGE_SIZE:
-            return None, message_protocol.error("INVALID_MESSAGE", "message too long")
-
-        try:
-            message = json.loads(line)
-        except ValueError:
-            return None, message_protocol.error("INVALID_JSON", "could not parse JSON")
-
-        if type(message) is not dict:
-            return None, message_protocol.error("INVALID_MESSAGE", "message must be a JSON object")
-        if "version" not in message:
-            return None, message_protocol.error("INVALID_MESSAGE", "missing field: version")
-        if message["version"] != message_protocol.PROTOCOL_VERSION:
-            return None, message_protocol.error("UNSUPPORTED_VERSION", "only version 1 is supported")
-        if message.get("type") not in FIELDS:
-            return None, message_protocol.error("INVALID_MESSAGE", f"unknown type: {message.get('type')}")
-
-        for field, field_type in FIELDS[message["type"]].items():
-            if field not in message:
-                return None, message_protocol.error("INVALID_MESSAGE", f"missing field: {field}")
-            if type(message[field]) is not field_type:
-                return None, message_protocol.error("INVALID_MESSAGE", f"wrong type for field: {field}")
-
-        if message["type"] == "HELLO" and not 1 <= len(message["client_name"]) <= 40:
-            return None, message_protocol.error("INVALID_MESSAGE", "client_name must be 1-40 chars")
-
-        return message, None
-
-    def handle_hello(self, sock, message):
-        print(f"Client '{message['client_name']}' will use {message['processes']} processes")
-        self.send_message(
-            sock, message_protocol.welcome(self.name, self.algorithm, self.target_hash)
+        self.db = Database(config["db_path"])
+        self.db.init_db()
+        self.users = UserManager(self.db)
+        self.jobs = JobManager(
+            self.db, config["target_hash"], config["search_start"], config["search_end"],
+            config["chunk_size"], config["lease_seconds"],
         )
+        closed = self.users.close_open_sessions()
+        log(f"Created {self.jobs.created} jobs, returned {self.jobs.recovered} ASSIGNED jobs to WAITING, "
+            f"closed {closed} open sessions")
+        log(f"Jobs: {self.jobs.counts()}")
 
-    def handle_request_work(self, sock, message):
-        if self.found is not None:
-            reply = message_protocol.stop(self.found)
+        self.connections = {}
+        self.connections_lock = threading.Lock()
+        self.next_conn_id = 1
 
-        elif self.range_start > self.range_end:
-            reply = message_protocol.no_more_work()
+    def send(self, conn, name, msg_type, **fields):
+        msg = p.make_message(msg_type, **fields)
+        log(f"{name} -> {describe(msg)}")
+        conn.send_message(msg)
 
+    def handle_hello(self, conn, name, state, message):
+        if not 1 <= len(message["client_name"]) <= 40:
+            raise p.ProtocolError(p.INVALID_MESSAGE, "client_name must be 1-40 chars")
+        log(f"{name} Client '{message['client_name']}' will use {message['processes']} processes")
+        state["hello"] = message
+        self.send(conn, name, p.WELCOME, server_name=self.name, algorithm=self.algorithm,
+                  target_hash=self.target_hash)
+
+    def handle_register(self, conn, name, message):
+        result = self.users.register(message["username"], message["password"])
+        if result == "OK":
+            log(f"{name} registered a new user")
+            self.send(conn, name, p.REGISTERED, username=message["username"])
         else:
-            start = self.range_start
-            end = min(start + self.chunk_size - 1, self.range_end)
-            self.range_start = end + 1
+            self.send(conn, name, p.ERROR, code=result, message="registration failed")
 
-            job_id = f"job-{self.next_job_id:06d}"
-            self.next_job_id += 1
-
-            self.jobs[job_id] = {"start": start, "end": end, "status": "assigned"}
-            reply = message_protocol.work(
-                job_id, start, end, self.target_hash, self.lease_seconds
-            )
-
-        self.send_message(sock, reply)
-
-    def handle_done(self, sock, message):
-        job = self.jobs.get(message["job_id"])
-        if job is None:
-            self.send_message(sock, message_protocol.error("UNKNOWN_JOB", "No such job"))
+    def handle_login(self, conn, name, state, message):
+        if state["session_id"] is not None:
+            raise p.ProtocolError(p.INVALID_MESSAGE, "already logged in")
+        ip, port = conn.peer
+        hello = state["hello"]
+        result, session_id = self.users.login(
+            message["username"], message["password"], ip, port, hello["client_name"], hello["processes"],
+        )
+        if result == p.BAD_LOGIN:
+            self.send(conn, name, p.ERROR, code=p.BAD_LOGIN, message="wrong username or password")
             return
+        if result == p.BLOCKED:
+            self.send(conn, name, p.ERROR, code=p.BLOCKED, message="this user is blocked")
+            return
+        state["session_id"] = session_id
+        with self.connections_lock:
+            self.connections[session_id] = conn
+        log(f"{name} logged in, session {session_id}")
+        self.send(conn, name, p.LOGIN_OK, username=message["username"])
 
-        job["status"] = "done"
+    def handle_request_work(self, conn, name, session_id):
+        kind, info = self.jobs.assign(session_id)
+        if kind == "BLOCKED":
+            self.send(conn, name, p.ERROR, code=p.BLOCKED, message="this user is blocked")
+            return False
+        if kind == "STOP":
+            self.send(conn, name, p.STOP, number=info)
+        elif kind == "NO_MORE_WORK":
+            self.send(conn, name, p.NO_MORE_WORK)
+        elif kind == "WAIT":
+            self.send(conn, name, p.WAIT, retry_after_ms=RETRY_AFTER_MS)
+        else:
+            self.send(conn, name, p.WORK, job_id=p.format_job_id(info["job_id"]), start=info["start"],
+                      end=info["end"], target_hash=self.target_hash, lease_seconds=self.lease_seconds)
+        return True
 
-    def handle_found(self, sock, message):
-        job = self.jobs.get(message["job_id"])
+    def handle_progress(self, conn, name, session_id, message):
+        if not self.jobs.progress(p.parse_job_id(message["job_id"]), session_id):
+            self.send(conn, name, p.ERROR, code=p.UNKNOWN_JOB, message="No such job")
+
+    def handle_done(self, conn, name, session_id, message):
+        if not self.jobs.done(p.parse_job_id(message["job_id"]), session_id):
+            self.send(conn, name, p.ERROR, code=p.UNKNOWN_JOB, message="No such job")
+
+    def handle_found(self, conn, name, session_id, message):
         number = message["number"]
+        result = self.jobs.found(p.parse_job_id(message["job_id"]), session_id, number)
 
-        if job is None:
-            self.send_message(sock, message_protocol.error("UNKNOWN_JOB", "No such job"))
-            return
-
-        if not job["start"] <= number <= job["end"]:
-            self.send_message(
-                sock, message_protocol.error("INVALID_RESULT", f"{number} is not in the job range")
-            )
-            return
-
-        calculated = hashlib.md5(str(number).encode("utf-8")).hexdigest()
-
-        if calculated == self.target_hash:
-            job["status"] = "found"
-            self.found = number
-            self.send_message(sock, message_protocol.stop(number))
-
+        if result == "OK":
+            log(f"{name} found {number}, sending STOP to everyone")
+            self.broadcast_stop(number)
+        elif result == "UNKNOWN_JOB":
+            self.send(conn, name, p.ERROR, code=p.UNKNOWN_JOB, message="No such job")
         else:
-            self.send_message(
-                sock, message_protocol.error("INVALID_RESULT", f"{number} is not the answer")
-            )
+            self.send(conn, name, p.ERROR, code=p.INVALID_RESULT, message=f"{number} is not the answer")
 
-    def handle_client(self, sock):
-        self.buffer = b""
-        said_hello = False
+    def broadcast_stop(self, number):
+        with self.connections_lock:
+            targets = list(self.connections.items())
+        for session_id, target in targets:
+            try:
+                self.send(target, f"[session {session_id}]", p.STOP, number=number)
+            except OSError:
+                pass
 
+    def handle_client(self, conn, conn_id):
+        name = f"[{conn_id}]"
+        state = {"hello": None, "session_id": None}
+        try:
+            self.serve_client(conn, name, state)
+        finally:
+            session_id = state["session_id"]
+            if session_id is not None:
+                with self.connections_lock:
+                    self.connections.pop(session_id, None)
+                for job_id in self.jobs.release(session_id):
+                    log(f"{name} released {p.format_job_id(job_id)}")
+                self.users.close_session(session_id)
+            conn.close()
+
+    def serve_client(self, conn, name, state):
         while True:
-            line = self.receive_message(sock)
-            if line is None:
-                print("Client disconnected.")
-                break
+            try:
+                message = conn.receive()
+            except p.ProtocolError as error:
+                self.send(conn, name, p.ERROR, code=error.code, message=error.message)
+                if state["hello"] is None or error.message == "message too long":
+                    return
+                continue
 
-            message, error = self.check_message(line)
+            if message is None:
+                log(f"{name} Client disconnected.")
+                return
+            log(f"{name} <- {describe(message)}")
+            msg_type = message["type"]
 
-            if error is not None:
-                self.send_message(sock, error)
-                if not said_hello or len(line) >= message_protocol.MAX_MESSAGE_SIZE:
-                    break
+            try:
+                if msg_type == p.HELLO:
+                    self.handle_hello(conn, name, state, message)
 
-            elif message["type"] == "HELLO":
-                self.handle_hello(sock, message)
-                said_hello = True
+                elif state["hello"] is None:
+                    self.send(conn, name, p.ERROR, code=p.INVALID_MESSAGE, message="HELLO must be the first message")
+                    return
 
-            elif not said_hello:
-                self.send_message(
-                    sock, message_protocol.error("INVALID_MESSAGE", "HELLO must be the first message")
-                )
-                break
+                elif msg_type == p.REGISTER:
+                    self.handle_register(conn, name, message)
 
-            elif message["type"] == "REQUEST_WORK":
-                self.handle_request_work(sock, message)
+                elif msg_type == p.LOGIN:
+                    self.handle_login(conn, name, state, message)
 
-            elif message["type"] == "DONE":
-                self.handle_done(sock, message)
+                elif msg_type in NEEDS_LOGIN and state["session_id"] is None:
+                    self.send(conn, name, p.ERROR, code=p.NOT_LOGGED_IN, message="login first")
 
-            else:
-                self.handle_found(sock, message)
+                elif msg_type == p.REQUEST_WORK:
+                    if not self.handle_request_work(conn, name, state["session_id"]):
+                        return
 
-        sock.close()
+                elif msg_type == p.PROGRESS:
+                    self.handle_progress(conn, name, state["session_id"], message)
+
+                elif msg_type == p.DONE:
+                    self.handle_done(conn, name, state["session_id"], message)
+
+                elif msg_type == p.FOUND:
+                    self.handle_found(conn, name, state["session_id"], message)
+
+                else:
+                    raise p.ProtocolError(p.INVALID_MESSAGE, f"unexpected type: {msg_type}")
+            except p.ProtocolError as error:
+                self.send(conn, name, p.ERROR, code=error.code, message=error.message)
+
+    def reaper(self):
+        while True:
+            time.sleep(REAPER_SECONDS)
+            for job_id, owner in self.jobs.release_expired():
+                log(f"[session {owner}] expired {p.format_job_id(job_id)}")
+
+    def block_user(self, user_id):
+        result = self.users.set_blocked(user_id, True)
+        if result != "OK":
+            return "FAILED", result
+        released = 0
+        sessions = self.users.active_sessions(user_id)
+        for session_id in sessions:
+            released += len(self.jobs.release(session_id))
+            with self.connections_lock:
+                conn = self.connections.get(session_id)
+            if conn is not None:
+                try:
+                    self.send(conn, f"[session {session_id}]", p.ERROR, code=p.BLOCKED, message="blocked by the admin")
+                except OSError:
+                    pass
+                conn.close()
+        return "DONE", f"closed {len(sessions)} session(s), released {released} job(s)"
+
+    def execute_command(self, command, argument):
+        if command == "BLOCK_USER":
+            return self.block_user(argument)
+        if command == "UNBLOCK_USER":
+            result = self.users.set_blocked(argument, False)
+            return ("DONE", f"user {argument} unblocked") if result == "OK" else ("FAILED", result)
+        if command == "SET_CHUNK_SIZE":
+            try:
+                return "DONE", self.jobs.set_chunk_size(argument)
+            except ChunkSizeError as error:
+                return "FAILED", str(error)
+        return "FAILED", f"unknown command {command}"
+
+    def command_loop(self):
+        while True:
+            time.sleep(COMMAND_SECONDS)
+            with self.db.session() as s:
+                pending = s.execute(
+                    select(Command.command_id, Command.command, Command.argument)
+                    .where(Command.status == "PENDING").order_by(Command.command_id)
+                ).all()
+            for command_id, command, argument in pending:
+                try:
+                    status, result = self.execute_command(command, argument)
+                except Exception as error:
+                    status, result = "FAILED", f"error: {error}"
+                log(f"command {command_id} {command} {argument}: {status} {result}")
+                with self.db.session() as s, s.begin():
+                    s.execute(update(Command).where(Command.command_id == command_id, Command.status == "PENDING")
+                              .values(status=status, done_at=time.time(), result=result))
 
     def run(self):
         server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server_socket.bind(("0.0.0.0", PORT))
+        server_socket.bind((self.host, self.port))
         server_socket.listen()
-        print("Server is listening")
+        log(f"Server is listening on {self.host}:{self.port}")
+        for ip in local_ips():
+            log(f"Clients can connect to: {ip} {self.port}")
+        threading.Thread(target=self.reaper, daemon=True).start()
+        threading.Thread(target=self.command_loop, daemon=True).start()
 
         while True:
             (client_socket, client_address) = server_socket.accept()
-            print(f"\nClient connected from {client_address}")
-            self.handle_client(client_socket)
+            conn_id = self.next_conn_id
+            self.next_conn_id += 1
+            conn = p.Connection(client_socket)
+            log(f"\n[{conn_id}] Client connected from {client_address}")
+            threading.Thread(target=self.handle_client, args=(conn, conn_id), daemon=True).start()
 
 
 if __name__ == "__main__":
-    Server().run()
+    Server(load_config(sys.argv[1] if len(sys.argv) > 1 else DEFAULT_CONFIG)).run()
