@@ -1,6 +1,7 @@
 import json
 import socket
 import threading
+import time
 
 import message_protocol
 from job_manager import JobManager
@@ -10,12 +11,14 @@ SEARCH_START = 1000000000
 SEARCH_END = 9999999999
 CHUNK_SIZE = 100000
 LEASE_SECONDS = 60
+REAPER_SECONDS = 1
 PORT = message_protocol.DEFAULT_PORT
 SERVER_NAME = "md5_server"
 
 FIELDS = {
     "HELLO": {"client_name": str, "processes": int},
     "REQUEST_WORK": {},
+    "PROGRESS": {"job_id": str, "checked_until": int},
     "DONE": {"job_id": str, "checked": int},
     "FOUND": {"job_id": str, "number": int, "calculated_hash": str},
 }
@@ -99,6 +102,11 @@ class Server:
             )
         conn.send(reply)
 
+    def handle_progress(self, conn, conn_id, message):
+        job_id = parse_job_id(message["job_id"])
+        if job_id is None or not self.jobs.progress(job_id, conn_id):
+            conn.send(message_protocol.error("UNKNOWN_JOB", "No such job"))
+
     def handle_done(self, conn, conn_id, message):
         job_id = parse_job_id(message["job_id"])
         if job_id is None or not self.jobs.done(job_id, conn_id):
@@ -117,6 +125,14 @@ class Server:
             conn.send(message_protocol.error("INVALID_RESULT", f"{number} is not the answer"))
 
     def handle_client(self, conn, conn_id):
+        try:
+            self.serve_client(conn, conn_id)
+        finally:
+            for job_id in self.jobs.release(conn_id):
+                message_protocol.log(f"{conn.name} released {format_job_id(job_id)}")
+            conn.close()
+
+    def serve_client(self, conn, conn_id):
         said_hello = False
 
         while True:
@@ -143,13 +159,20 @@ class Server:
             elif message["type"] == "REQUEST_WORK":
                 self.handle_request_work(conn, conn_id)
 
+            elif message["type"] == "PROGRESS":
+                self.handle_progress(conn, conn_id, message)
+
             elif message["type"] == "DONE":
                 self.handle_done(conn, conn_id, message)
 
             else:
                 self.handle_found(conn, conn_id, message)
 
-        conn.close()
+    def reaper(self):
+        while True:
+            time.sleep(REAPER_SECONDS)
+            for job_id, owner in self.jobs.release_expired():
+                message_protocol.log(f"[{owner}] expired {format_job_id(job_id)}")
 
     def run(self):
         server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -157,6 +180,7 @@ class Server:
         server_socket.bind(("0.0.0.0", self.port))
         server_socket.listen()
         message_protocol.log("Server is listening")
+        threading.Thread(target=self.reaper, daemon=True).start()
 
         while True:
             (client_socket, client_address) = server_socket.accept()

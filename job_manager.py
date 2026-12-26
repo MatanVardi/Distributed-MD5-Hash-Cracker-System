@@ -51,6 +51,39 @@ class JobManager:
             return None
         return job
 
+    def _back_to_waiting(self, job):
+        job["status"] = WAITING
+        job["owner"] = None
+        job["lease_until"] = None
+        job["attempts"] += 1
+
+    def progress(self, job_id, owner):
+        with self._lock:
+            job = self._held_by(job_id, owner)
+            if job is None:
+                return False
+            job["lease_until"] = time.time() + self.lease_seconds
+            return True
+
+    def release(self, owner):
+        with self._lock:
+            released = []
+            for job_id, job in self._jobs.items():
+                if job["status"] == ASSIGNED and job["owner"] == owner:
+                    self._back_to_waiting(job)
+                    released.append(job_id)
+            return released
+
+    def release_expired(self):
+        with self._lock:
+            now = time.time()
+            expired = []
+            for job_id, job in self._jobs.items():
+                if job["status"] == ASSIGNED and job["lease_until"] < now:
+                    expired.append((job_id, job["owner"]))
+                    self._back_to_waiting(job)
+            return expired
+
     def done(self, job_id, owner):
         with self._lock:
             job = self._held_by(job_id, owner)
