@@ -435,34 +435,33 @@ def check_same_user_two_sessions():
 
 
 def check_jobs_in_db_many_clients():
-    start, end = 1000000000, 1003999999
-    server, port, log = helpers.start_server(search_start=start, search_end=end, chunk_size=100000, lease_seconds=3)
+    start, chunk = 1000000000, 5_000_000
+    end = start + 40 * chunk - 1
+    server, port, log = helpers.start_server(search_start=start, search_end=end, chunk_size=chunk, lease_seconds=3)
     db_path = os.path.join(helpers.TMP, f"test_{port}.db")
     clients = [helpers.start_client(port, f"w{i}") for i in range(3)]
-    victim, _ = helpers.start_client(port, "victim")
+    victim, _ = helpers.start_client(port, "victim", display="victim")
     silent, send_s, recv_s = helpers.raw_client(port, "silent")
     send_s({"type": "REQUEST_WORK"})
-    silent_job = recv_s()["job_id"]
-    victim_job = None
-    for _ in range(100):
-        rows = db_rows(db_path, "SELECT j.job_id FROM jobs j JOIN sessions s ON j.session_id = s.session_id "
-                                "WHERE s.client_name = 'md5_client' AND j.status = 'ASSIGNED' ORDER BY j.job_id DESC")
-        if len(rows) >= 4:
-            break
-        time.sleep(0.1)
+    silent_job = int(recv_s()["job_id"][4:])
+    victim_job = wait_until(lambda: db_rows(
+        db_path, "SELECT j.job_id FROM jobs j JOIN sessions s ON j.session_id = s.session_id "
+                 "WHERE s.client_name = 'victim' AND j.status = 'ASSIGNED'"), step=0.1)
     helpers.kill_tree(victim)
     for proc, _ in clients:
-        proc.wait(timeout=600)
+        proc.wait(timeout=900)
     silent.close()
     server.terminate()
     status = db_rows(db_path, "SELECT status, COUNT(*) FROM jobs GROUP BY status")
-    retried = db_rows(db_path, "SELECT job_id, attempts FROM jobs WHERE attempts > 0 ORDER BY job_id")
+    retried = db_rows(db_path, "SELECT job_id, attempts, status FROM jobs WHERE attempts > 0 ORDER BY job_id")
     holes, doubles = checklist_queries(db_path, NEVER)
-    silent_id = int(silent_job[4:])
-    ok = (status == [("DONE", 40)] and not holes and not doubles and len(retried) >= 2
-          and (silent_id, 1) in retried and all(a == 1 for _, a in retried))
+    victim_id = victim_job[0][0] if victim_job else None
+    ok = (status == [("DONE", 40)] and not holes and not doubles
+          and sorted(r[0] for r in retried) == sorted({silent_id for silent_id in (silent_job, victim_id)})
+          and all(r[1] == 1 for r in retried))
     report("3 clients + 1 killed + 1 silent work to the end: all 40 jobs DONE, both checklist queries empty",
-           ok, f"status {status}, jobs retried (job_id, attempts): {retried}, holes {holes}, doubles {doubles}")
+           ok, f"status {status}, killed client's job {victim_id}, silent client's job {silent_job}, "
+               f"retried (job_id, attempts, status): {retried}, holes {holes}, doubles {doubles}")
 
 
 def check_restart_continues():
@@ -653,7 +652,173 @@ def check_server_commands():
            not holes and not doubles and dict(statuses).get("DONE") == 1, f"statuses {statuses}, released job {victim_job}")
 
 
+def wait_until(condition, timeout=120, step=0.3):
+    end = time.time() + timeout
+    while time.time() < end:
+        value = condition()
+        if value:
+            return value
+        time.sleep(step)
+    return None
+
+
+def check_demo_scenario():
+    import admin_web
+    start = 1000000000
+    config, path, db = admin_setup("demo", search_start=start, search_end=start + 400_000_000 - 1,
+                                   chunk_size=20_000_000, lease_seconds=60)
+    dbp = config["db_path"]
+    server, log = helpers.start_server_from(path, config["port"])
+    app = admin_web.create_app(config)
+    web = app.test_client()
+    web.post("/login", data={"username": "boss_admin", "password": "admin_pw1"})
+    token = csrf_of(web)
+    steps = []
+
+    def step(name, ok, detail=""):
+        steps.append(bool(ok))
+        print(f"   {'ok ' if ok else 'BAD'} {name}: {detail}")
+
+    page = web.get("/sessions").get_data(as_text=True)
+    statuses = db_rows(dbp, "SELECT status, COUNT(*) FROM jobs GROUP BY status")
+    step("1-2 sessions page empty, all jobs WAITING", "Connected now (0)" in page and statuses == [("WAITING", 20)],
+         f"{statuses}")
+
+    clients = {n: helpers.start_client(config["port"], f"demo_{n}", display=f"client_{n}", username=f"user_{n}")
+               for n in "ABCD"}
+    assigned = wait_until(lambda: (lambda r: r if len(r) == 4 else None)(db_rows(
+        dbp, "SELECT j.session_id, s.client_name FROM jobs j JOIN sessions s ON j.session_id = s.session_id "
+             "WHERE j.status = 'ASSIGNED'")))
+    page = web.get("/sessions").get_data(as_text=True)
+    step("3-4 four active sessions, four ASSIGNED jobs with different session_id",
+         assigned and len({r[0] for r in assigned}) == 4 and "Connected now (4)" in page,
+         f"{sorted(r[1] for r in assigned or [])}")
+
+    web.post("/command", data={"csrf": token, "command": "SET_CHUNK_SIZE", "argument": "500000"})
+    chunk = wait_until(lambda: (lambda r: r if r and r[0][0] != "PENDING" else None)(
+        db_rows(dbp, "SELECT status, result FROM commands WHERE command = 'SET_CHUNK_SIZE'")))
+    done_before = db_rows(dbp, "SELECT COUNT(*) FROM jobs WHERE status = 'DONE'")[0][0]
+    more_done = wait_until(lambda: db_rows(dbp, "SELECT COUNT(*) FROM jobs WHERE status = 'DONE'")[0][0] >= done_before + 4,
+                           timeout=240)
+    step("5-6 chunk_size reduced: command DONE, WAITING split, more DONE rows appear",
+         chunk and chunk[0][0] == "DONE" and more_done, f"{chunk[0][1] if chunk else None}")
+
+    c_user = db_rows(dbp, "SELECT user_id FROM users WHERE username_hash = ?",
+                     __import__("hashlib").md5(b"user_C").hexdigest())[0][0]
+    c_session = db_rows(dbp, "SELECT session_id FROM sessions WHERE client_name = 'client_C'")[0][0]
+    c_job = wait_until(lambda: db_rows(dbp, "SELECT job_id FROM jobs WHERE session_id = ? AND status = 'ASSIGNED'", c_session))
+    web.post("/command", data={"csrf": token, "command": "BLOCK_USER", "argument": str(c_user), "back": "/sessions"})
+    block = wait_until(lambda: (lambda r: r if r and r[0][0] != "PENDING" else None)(
+        db_rows(dbp, "SELECT status, result FROM commands WHERE command = 'BLOCK_USER'")))
+    c_proc, c_log = clients["C"]
+    c_code = c_proc.wait(timeout=60)
+    c_text = open(c_log, encoding="utf-8").read()
+    released = db_rows(dbp, "SELECT job_id, status, attempts FROM jobs WHERE attempts > 0")
+    taken = wait_until(lambda: db_rows(dbp, "SELECT session_id, status FROM jobs WHERE job_id = ? AND session_id IS NOT NULL",
+                                       released[0][0]) if len(released) == 1 else None, timeout=120)
+    step("7 block client_C: DONE 'closed 1 session, released 1 job', client prints BLOCKED, its job back with attempts=1, another client takes it",
+         block and block[0][0] == "DONE" and "closed 1 session(s), released 1 job(s)" == block[0][1]
+         and "BLOCKED" in c_text and c_code == 0 and len(released) == 1 and released[0][2] == 1
+         and taken and taken[0][0] != c_session,
+         f"{block[0][1] if block else None}; released job {released}; then taken by session {taken[0][0] if taken else None} (client_C was {c_session})")
+
+    time.sleep(3)
+    c_closed = db_rows(dbp, "SELECT disconnected_at FROM sessions WHERE session_id = ?", c_session)[0][0]
+    c_new_jobs = db_rows(dbp, "SELECT COUNT(*) FROM jobs j JOIN sessions s ON j.session_id = s.session_id "
+                              "WHERE s.user_id = ? AND j.assigned_at > ?", c_user, c_closed or 0)[0][0]
+    others = db_rows(dbp, "SELECT COUNT(DISTINCT j.session_id) FROM jobs j WHERE j.status = 'ASSIGNED'")[0][0]
+    step("8 client_C session has disconnected_at, no new jobs for client_C, the other three keep working",
+         c_closed and c_new_jobs == 0 and others == 3, f"new jobs for C: {c_new_jobs}, sessions working: {others}")
+
+    sessions_before = db_rows(dbp, "SELECT COUNT(*) FROM sessions")[0][0]
+    again, again_log = helpers.start_client(config["port"], "demo_C2", display="client_C", username="user_C", register=False)
+    again.wait(timeout=60)
+    sessions_after = db_rows(dbp, "SELECT COUNT(*) FROM sessions")[0][0]
+    step("9 client_C logs in again: BLOCKED, no new sessions row",
+         "Disconnected: BLOCKED" in open(again_log, encoding="utf-8").read() and sessions_after == sessions_before,
+         f"sessions {sessions_before} -> {sessions_after}")
+
+    web.post("/command", data={"csrf": token, "command": "UNBLOCK_USER", "argument": str(c_user)})
+    wait_until(lambda: db_rows(dbp, "SELECT 1 FROM commands WHERE command = 'UNBLOCK_USER' AND status = 'DONE'"))
+    back, back_log = helpers.start_client(config["port"], "demo_C3", display="client_C", username="user_C", register=False)
+    new_session = wait_until(lambda: db_rows(dbp, "SELECT session_id FROM sessions WHERE client_name = 'client_C' "
+                                                  "AND disconnected_at IS NULL"))
+    got_job = wait_until(lambda: db_rows(dbp, "SELECT job_id FROM jobs WHERE session_id = ?", new_session[0][0])
+                         if new_session else None)
+    step("10 unblock client_C: LOGIN_OK, new sessions row, new jobs for the new session",
+         new_session and got_job and "Logged in." in open(back_log, encoding="utf-8").read(),
+         f"new session {new_session[0][0] if new_session else None}, jobs {len(got_job or [])}")
+
+    for proc, _ in list(clients.values()) + [(back, None)]:
+        helpers.kill_tree(proc)
+    time.sleep(1)
+    holes, doubles = checklist_queries(dbp, config["target_hash"])
+    commands_page = web.get("/commands").get_data(as_text=True)
+    step("11 both checklist queries return no rows; commands page shows status and result",
+         not holes and not doubles and "closed 1 session(s), released 1 job(s)" in commands_page,
+         f"holes {holes}, doubles {doubles}")
+    server.terminate()
+    report("demo scenario from checklist section 8 (4 clients, chunk change, block, unblock)", all(steps),
+           f"{sum(steps)}/{len(steps)} steps")
+
+
+def check_found_in_db():
+    start = 1000000000
+    number = start + 12_345_678
+    target = __import__("hashlib").md5(str(number).encode()).hexdigest()
+    server, port, log = helpers.start_server(target_hash=target, search_start=start, search_end=start + 99_999_999,
+                                             chunk_size=5_000_000)
+    dbp = os.path.join(helpers.TMP, f"test_{port}.db")
+    clients = [helpers.start_client(port, f"find{i}") for i in range(3)]
+    codes = [proc.wait(timeout=600) for proc, _ in clients]
+    gone = helpers.workers_gone()
+    late, send_l, recv_l = helpers.raw_client(port, "late")
+    send_l({"type": "REQUEST_WORK"})
+    late_reply = recv_l()
+    late.close()
+    server.terminate()
+    found = db_rows(dbp, "SELECT status, found_number FROM jobs WHERE status = 'FOUND'")
+    stops = sum("'type': 'STOP'" in open(path, encoding="utf-8").read() for _, path in clients)
+    report("one client finds the number: FOUND row in the db, all 3 clients get STOP, all processes end, later REQUEST_WORK gets STOP",
+           found == [("FOUND", number)] and stops == 3 and codes == [0, 0, 0] and gone and late_reply["type"] == "STOP",
+           f"jobs row {found}, STOP in {stops}/3, late client got {late_reply['type']}")
+
+
+def check_injection_is_data():
+    server, port, log = helpers.start_server()
+    dbp = os.path.join(helpers.TMP, f"test_{port}.db")
+    sock, send, recv = hello_only(port)
+    evil = "' OR 1=1 --"
+    send({"type": "REGISTER", "username": "real_user", "password": evil})
+    reg = recv()["type"]
+    send({"type": "LOGIN", "username": evil, "password": evil})
+    by_name = recv().get("code")
+    send({"type": "LOGIN", "username": "real_user", "password": "' OR '1'='1"})
+    other = recv().get("code")
+    send({"type": "LOGIN", "username": "real_user", "password": evil})
+    exact = recv()["type"]
+    sock.close()
+    server.terminate()
+    tables = [r[0] for r in db_rows(dbp, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+    report("' OR 1=1 -- is plain data: as a password it works only exactly, as a username it is BAD_LOGIN",
+           reg == "REGISTERED" and by_name == "BAD_LOGIN" and other == "BAD_LOGIN" and exact == "LOGIN_OK"
+           and tables == ["commands", "jobs", "sessions", "users"],
+           f"register {reg}, login as {evil!r} -> {by_name}, other injection -> {other}, exact password -> {exact}")
+
+
+def check_teacher_tests():
+    import subprocess
+    r = subprocess.run([sys.executable, "test_protocol.py"], cwd=helpers.ROOT, capture_output=True, text=True)
+    tail = r.stderr.strip().splitlines()[-3:]
+    report("python test_protocol.py ends with OK (20 tests)", r.returncode == 0 and tail[-1] == "OK"
+           and "Ran 20 tests" in r.stderr, " | ".join(tail))
+
+
 CHECKS = {
+    "teacher": check_teacher_tests,
+    "demo": check_demo_scenario,
+    "found_db": check_found_in_db,
+    "injection": check_injection_is_data,
     "admin_web": check_admin_web,
     "server_commands": check_server_commands,
     "client_class": check_client_class_and_blocked,

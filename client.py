@@ -42,6 +42,12 @@ def init_worker(stop_event, results):
     global _stop_event, _results
     _stop_event = stop_event
     _results = results
+    threading.Thread(target=exit_with_parent, daemon=True).start()
+
+
+def exit_with_parent():
+    multiprocessing.parent_process().join()
+    os._exit(0)
 
 
 def search_part(job_id, start, end, target_hash):
@@ -81,8 +87,10 @@ def search_parallel(pool, start, end, target_hash, processes):
 
 
 class Client:
-    def __init__(self, host, port, pool, stop_event, results, username, password, register, report):
+    def __init__(self, host, port, pool, stop_event, results, username, password, register, report,
+                 client_name=CLIENT_NAME):
         self.report = report
+        self.client_name = client_name
         self.blocked = False
         self.host = host
         self.port = port
@@ -202,7 +210,7 @@ class Client:
         return result
 
     def talk(self):
-        self.send(p.HELLO, client_name=CLIENT_NAME, processes=PROCESSES)
+        self.send(p.HELLO, client_name=self.client_name, processes=PROCESSES)
         reply = self.wait_for(["WELCOME"])
         if reply is None or reply["type"] == "ERROR":
             return reply["code"] if reply else "CONNECTION_LOST"
@@ -258,21 +266,22 @@ def ask_address(argv, ask=input):
 
 
 def ask_credentials(ask=input, ask_secret=getpass.getpass):
+    client_name = ask(f"Display name [{CLIENT_NAME}]: ").strip()[:40] or CLIENT_NAME
     register = ask("Register a new user? [y/N]: ").strip().lower() == "y"
     username = ask("Username: ").strip()
     password = ask_secret("Password: ")
-    return username, password, register
+    return client_name, username, password, register
 
 
 def main(argv, ask=input, ask_secret=getpass.getpass):
     host, port = ask_address(argv, ask)
-    username, password, register = ask_credentials(ask, ask_secret)
+    client_name, username, password, register = ask_credentials(ask, ask_secret)
 
     stop_event = multiprocessing.Event()
     results = multiprocessing.Queue()
     pool = multiprocessing.Pool(PROCESSES, initializer=init_worker, initargs=(stop_event, results))
     try:
-        result = Client(host, port, pool, stop_event, results, username, password, register, log).run()
+        result = Client(host, port, pool, stop_event, results, username, password, register, log, client_name).run()
     finally:
         pool.close()
         pool.join()

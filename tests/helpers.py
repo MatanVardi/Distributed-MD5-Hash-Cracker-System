@@ -65,11 +65,11 @@ def start_server(**overrides):
     return proc, config["port"], log_path
 
 
-def start_client(port, name, max_jobs=None, username=None, password="secret1", register=True):
+def start_client(port, name, max_jobs=None, username=None, password="secret1", register=True, display=""):
     log_path = os.path.join(TMP, f"client_{name}_{port}.log")
     log = open(log_path, "w", encoding="utf-8")
     username = username or f"user_{name}"
-    answers = ["y" if register else "n", username]
+    answers = [display, "y" if register else "n", username]
     code = (
         f"import client; client.MAX_JOBS = {max_jobs!r}; answers = {answers!r}; "
         f"client.main(['client.py', '127.0.0.1', '{port}'], "
