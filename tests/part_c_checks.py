@@ -495,7 +495,45 @@ def check_restart_continues():
            f"first job after restart: job-000004, jobs in db {count} (not created twice)")
 
 
+def check_client_class_and_blocked():
+    import ast
+    tree = ast.parse(open(os.path.join(helpers.ROOT, "client.py"), encoding="utf-8").read())
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Client")
+    calls = [n.func.id for n in ast.walk(cls) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
+    report("the Client class has no input() or print()", "print" not in calls and "input" not in calls)
+
+    server, port, log = helpers.start_server(chunk_size=20_000_000)
+    db_path = os.path.join(helpers.TMP, f"test_{port}.db")
+    sock, send, recv = helpers.raw_client(port, "wrongpw")
+    sock.close()
+    bad, bad_log = helpers.start_client(port, "wrongpw", register=False, password="not_it_1")
+    bad.wait(timeout=60)
+    good, good_log = helpers.start_client(port, "blockme")
+    for _ in range(300):
+        if db_rows(db_path, "SELECT COUNT(*) FROM jobs WHERE status = 'DONE'")[0][0] >= 1:
+            break
+        time.sleep(0.1)
+    import sqlite3
+    conn = sqlite3.connect(db_path, timeout=5)
+    conn.execute("UPDATE users SET is_blocked = 1 WHERE username_hash = ?",
+                 (__import__("hashlib").md5(b"user_blockme").hexdigest(),))
+    conn.commit()
+    conn.close()
+    code = good.wait(timeout=120)
+    gone = helpers.workers_gone()
+    server.terminate()
+    bad_text = open(bad_log, encoding="utf-8").read()
+    good_text = open(good_log, encoding="utf-8").read()
+    rate = [line for line in good_text.splitlines() if "numbers/s" in line]
+    report("wrong password: the client ends with BAD_LOGIN", "Disconnected: BAD_LOGIN" in bad_text)
+    report("client prints numbers per second for each job", bool(rate), rate[0].strip() if rate else "")
+    report("blocked user: client prints BLOCKED, exits, and all its processes end",
+           "BLOCKED: this user was blocked" in good_text and code == 0 and gone,
+           f"exit {code}, pool processes left: {0 if gone else len(helpers.pool_workers())}")
+
+
 CHECKS = {
+    "client_class": check_client_class_and_blocked,
     "race": check_done_against_reaper,
     "progress_db": check_progress_updates_db,
     "two_sessions": check_same_user_two_sessions,

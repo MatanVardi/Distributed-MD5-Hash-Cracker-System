@@ -81,7 +81,9 @@ def search_parallel(pool, start, end, target_hash, processes):
 
 
 class Client:
-    def __init__(self, host, port, pool, stop_event, results, username, password, register):
+    def __init__(self, host, port, pool, stop_event, results, username, password, register, report):
+        self.report = report
+        self.blocked = False
         self.host = host
         self.port = port
         self.username = username
@@ -95,7 +97,7 @@ class Client:
 
     def send(self, msg_type, **fields):
         msg = p.make_message(msg_type, **fields)
-        log(f" -> {describe(msg)}")
+        self.report(f" -> {describe(msg)}")
         self.conn.send_message(msg)
 
     def listen(self):
@@ -103,15 +105,18 @@ class Client:
             try:
                 message = self.conn.receive()
             except p.ProtocolError as error:
-                print(f"Server sent a bad message: {error}")
+                self.report(f"Server sent a bad message: {error}")
                 message = None
             if message is not None:
-                log(f" <- {describe(message)}")
+                self.report(f" <- {describe(message)}")
             if message is None:
                 self.stop_event.set()
                 self.inbox.put(None)
                 return
             if message.get("type") == "STOP":
+                self.stop_event.set()
+            if message.get("type") == "ERROR" and message.get("code") == p.BLOCKED:
+                self.blocked = True
                 self.stop_event.set()
             self.inbox.put(message)
 
@@ -119,14 +124,14 @@ class Client:
         while True:
             message = self.inbox.get()
             if message is None:
-                print("Connection closed by server.")
+                self.report("Connection closed by server.")
                 return None
             if message.get("type") == "ERROR" and message.get("code") == "UNKNOWN_JOB":
-                print(f"Server: {message.get('message')}")
+                self.report(f"Server: {message.get('message')}")
                 continue
             if message.get("type") in expected_types or message.get("type") == "ERROR":
                 return message
-            print(f"Ignoring unexpected message: {message.get('type')}")
+            self.report(f"Ignoring unexpected message: {message.get('type')}")
 
     def work_on(self, work):
         job_id = work["job_id"]
@@ -140,7 +145,8 @@ class Client:
         ]
 
         progress_every = min(PROGRESS_SECONDS, work["lease_seconds"] / 3)
-        last_progress = time.monotonic()
+        began = time.monotonic()
+        last_progress = began
         remaining = len(parts)
         checked = 0
         found = None
@@ -167,49 +173,52 @@ class Client:
             return "FOUND", found
         if self.stop_event.is_set() or checked != total:
             return "STOPPED", None
+        seconds = time.monotonic() - began
+        self.report(f"Checked {checked:,} numbers in {seconds:.1f} s ({checked / max(seconds, 1e-9):,.0f} numbers/s)")
         return "DONE", checked
 
     def run(self):
         try:
             sock = socket.create_connection((self.host, self.port))
         except OSError as error:
-            print(f"Could not connect to {self.host}:{self.port}: {error}")
-            return
+            self.report(f"Could not connect to {self.host}:{self.port}: {error}")
+            return "NO_CONNECTION"
         self.conn = p.Connection(sock)
-        print(f"Connected to {self.host}:{self.port}")
+        self.report(f"Connected to {self.host}:{self.port}")
         listener = threading.Thread(target=self.listen, daemon=True)
         listener.start()
 
         try:
-            self.talk()
+            result = self.talk()
         except OSError:
-            print("Connection lost.")
+            result = "CONNECTION_LOST"
         finally:
             self.stop_event.set()
             self.conn.close()
             listener.join(timeout=2)
-            print("Disconnected.")
+        if self.blocked:
+            result = p.BLOCKED
+        self.report(f"Disconnected: {result}")
+        return result
 
     def talk(self):
         self.send(p.HELLO, client_name=CLIENT_NAME, processes=PROCESSES)
         reply = self.wait_for(["WELCOME"])
         if reply is None or reply["type"] == "ERROR":
-            return
+            return reply["code"] if reply else "CONNECTION_LOST"
 
         if self.register:
             self.send(p.REGISTER, username=self.username, password=self.password)
             reply = self.wait_for(["REGISTERED"])
             if reply is None or reply["type"] == "ERROR":
-                print(f"Registration failed: {reply['code'] if reply else 'no reply'}")
-                return
-            print("Registered.")
+                return reply["code"] if reply else "CONNECTION_LOST"
+            self.report("Registered.")
 
         self.send(p.LOGIN, username=self.username, password=self.password)
         reply = self.wait_for(["LOGIN_OK"])
         if reply is None or reply["type"] == "ERROR":
-            print(f"Login failed: {reply['code'] if reply else 'no reply'}")
-            return
-        print("Logged in.")
+            return reply["code"] if reply else "CONNECTION_LOST"
+        self.report("Logged in.")
 
         jobs_done = 0
         while MAX_JOBS is None or jobs_done < MAX_JOBS:
@@ -217,10 +226,12 @@ class Client:
             reply = self.wait_for(["WORK", "WAIT", "STOP", "NO_MORE_WORK"])
             if reply is not None and reply["type"] == "WAIT":
                 if self.stop_event.wait(reply["retry_after_ms"] / 1000):
-                    break
+                    return "STOPPED"
                 continue
-            if reply is None or reply["type"] != "WORK":
-                break
+            if reply is None:
+                return "CONNECTION_LOST"
+            if reply["type"] != "WORK":
+                return reply.get("code", reply["type"])
 
             status, value = self.work_on(reply)
 
@@ -230,10 +241,11 @@ class Client:
             elif status == "FOUND":
                 self.send(p.FOUND, job_id=reply["job_id"], number=value, calculated_hash=md5_of(value))
                 self.wait_for(["STOP"])
-                break
+                return p.STOP
             else:
-                print("Stopped in the middle of a job.")
-                break
+                self.report("Stopped in the middle of a job.")
+                return "STOPPED"
+        return "MAX_JOBS"
 
 
 def ask_address(argv, ask=input):
@@ -260,11 +272,13 @@ def main(argv, ask=input, ask_secret=getpass.getpass):
     results = multiprocessing.Queue()
     pool = multiprocessing.Pool(PROCESSES, initializer=init_worker, initargs=(stop_event, results))
     try:
-        Client(host, port, pool, stop_event, results, username, password, register).run()
+        result = Client(host, port, pool, stop_event, results, username, password, register, log).run()
     finally:
         pool.close()
         pool.join()
         print("All worker processes finished.")
+    if result == p.BLOCKED:
+        print("BLOCKED: this user was blocked by the admin.")
 
 
 if __name__ == "__main__":
