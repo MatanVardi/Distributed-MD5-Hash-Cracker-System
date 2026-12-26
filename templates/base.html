@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MD5 admin</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; color: #1d2733; background: #f6f7f9; }
+  header { background: #1d2733; color: #fff; padding: 10px 24px; display: flex; gap: 20px; align-items: center; }
+  header a { color: #fff; text-decoration: none; }
+  header form { margin-left: auto; }
+  main { padding: 16px 24px; }
+  .summary { background: #fff; border: 1px solid #d8dde3; border-radius: 6px; padding: 10px 14px; margin-bottom: 14px; }
+  .bar { height: 10px; background: #e3e7ec; border-radius: 5px; overflow: hidden; margin-top: 6px; }
+  .bar div { height: 100%; background: #2f7d4f; }
+  table { border-collapse: collapse; background: #fff; width: 100%; font-size: 14px; }
+  th, td { border: 1px solid #d8dde3; padding: 5px 8px; text-align: left; }
+  th { background: #eef1f4; }
+  .flash { background: #fff6d6; border: 1px solid #e6cf7a; padding: 8px 12px; margin-bottom: 12px; }
+  form.inline { display: inline; }
+  button { cursor: pointer; }
+</style>
+</head>
+<body>
+<header>
+  <strong>MD5 admin</strong>
+  {% if csrf %}
+  <a href="{{ url_for('users_page') }}">Users</a>
+  <a href="{{ url_for('sessions_page') }}">Sessions</a>
+  <a href="{{ url_for('jobs') }}">Jobs</a>
+  <a href="{{ url_for('commands') }}">Commands</a>
+  <form method="post" action="{{ url_for('logout') }}"><button>Log out</button></form>
+  {% endif %}
+</header>
+<main>
+  {% for message in get_flashed_messages() %}<div class="flash">{{ message }}</div>{% endfor %}
+  {% if counts %}
+  <div class="summary">
+    Checked {{ "%.4f"|format(percent) }}% of the range ·
+    {% for status, count in counts.items() %}{{ status }}: {{ count }}{% if not loop.last %} · {% endif %}{% endfor %}
+    <div class="bar"><div style="width: {{ percent }}%"></div></div>
+  </div>
+  {% endif %}
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>

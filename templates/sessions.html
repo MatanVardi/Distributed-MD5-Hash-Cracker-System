@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% macro session_table(rows, buttons) %}
+<table>
+  <tr><th>session</th><th>user_id</th><th>client_name</th><th>ip</th><th>port</th><th>processes</th>
+      <th>connected</th><th>last seen</th><th>disconnected</th>{% if buttons %}<th></th>{% endif %}</tr>
+  {% for row in rows %}
+  <tr>
+    <td>{{ row.session_id }}</td><td>{{ row.user_id }}</td><td>{{ row.client_name }}</td><td>{{ row.ip }}</td>
+    <td>{{ row.port }}</td><td>{{ row.processes }}</td><td>{{ row.connected_at|when }}</td>
+    <td>{{ row.last_seen_at|when }}</td><td>{{ row.disconnected_at|when }}</td>
+    {% if buttons %}<td>{% with user_id=row.user_id, is_admin=row.is_admin, is_blocked=row.is_blocked %}{% include "_block_buttons.html" %}{% endwith %}</td>{% endif %}
+  </tr>
+  {% else %}
+  <tr><td colspan="10">None.</td></tr>
+  {% endfor %}
+</table>
+{% endmacro %}
+{% block content %}
+<h2>Connected now ({{ active|length }})</h2>
+{{ session_table(active, True) }}
+<h2>Recently disconnected</h2>
+{{ session_table(closed, False) }}
+{% endblock %}

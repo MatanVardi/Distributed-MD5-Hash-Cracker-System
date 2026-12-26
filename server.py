@@ -3,15 +3,19 @@ import sys
 import threading
 import time
 
+from sqlalchemy import select, update
+
 import protocol as p
 from common.config import load_config
 from common.db import Database
 from common.log import describe, log
-from job_manager import JobManager
+from job_manager import ChunkSizeError, JobManager
+from models import Command
 from user_manager import UserManager
 
 DEFAULT_CONFIG = "server_config.json"
 REAPER_SECONDS = 1
+COMMAND_SECONDS = 1
 RETRY_AFTER_MS = 1000
 SERVER_NAME = "md5_server"
 NEEDS_LOGIN = (p.REQUEST_WORK, p.PROGRESS, p.DONE, p.FOUND)
@@ -208,6 +212,55 @@ class Server:
             for job_id, owner in self.jobs.release_expired():
                 log(f"[session {owner}] expired {p.format_job_id(job_id)}")
 
+    def block_user(self, user_id):
+        result = self.users.set_blocked(user_id, True)
+        if result != "OK":
+            return "FAILED", result
+        released = 0
+        sessions = self.users.active_sessions(user_id)
+        for session_id in sessions:
+            released += len(self.jobs.release(session_id))
+            with self.connections_lock:
+                conn = self.connections.get(session_id)
+            if conn is not None:
+                try:
+                    self.send(conn, f"[session {session_id}]", p.ERROR, code=p.BLOCKED, message="blocked by the admin")
+                except OSError:
+                    pass
+                conn.close()
+        return "DONE", f"closed {len(sessions)} session(s), released {released} job(s)"
+
+    def execute_command(self, command, argument):
+        if command == "BLOCK_USER":
+            return self.block_user(argument)
+        if command == "UNBLOCK_USER":
+            result = self.users.set_blocked(argument, False)
+            return ("DONE", f"user {argument} unblocked") if result == "OK" else ("FAILED", result)
+        if command == "SET_CHUNK_SIZE":
+            try:
+                return "DONE", self.jobs.set_chunk_size(argument)
+            except ChunkSizeError as error:
+                return "FAILED", str(error)
+        return "FAILED", f"unknown command {command}"
+
+    def command_loop(self):
+        while True:
+            time.sleep(COMMAND_SECONDS)
+            with self.db.session() as s:
+                pending = s.execute(
+                    select(Command.command_id, Command.command, Command.argument)
+                    .where(Command.status == "PENDING").order_by(Command.command_id)
+                ).all()
+            for command_id, command, argument in pending:
+                try:
+                    status, result = self.execute_command(command, argument)
+                except Exception as error:
+                    status, result = "FAILED", f"error: {error}"
+                log(f"command {command_id} {command} {argument}: {status} {result}")
+                with self.db.session() as s, s.begin():
+                    s.execute(update(Command).where(Command.command_id == command_id, Command.status == "PENDING")
+                              .values(status=status, done_at=time.time(), result=result))
+
     def run(self):
         server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -217,6 +270,7 @@ class Server:
         for ip in local_ips():
             log(f"Clients can connect to: {ip} {self.port}")
         threading.Thread(target=self.reaper, daemon=True).start()
+        threading.Thread(target=self.command_loop, daemon=True).start()
 
         while True:
             (client_socket, client_address) = server_socket.accept()

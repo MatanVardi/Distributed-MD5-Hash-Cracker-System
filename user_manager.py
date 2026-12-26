@@ -66,3 +66,20 @@ class UserManager:
         with self.db.session() as s, s.begin():
             return s.execute(update(UserSession).where(UserSession.disconnected_at.is_(None))
                              .values(disconnected_at=time.time())).rowcount
+
+    def set_blocked(self, user_id, blocked):
+        with self.db.immediate() as s, s.begin():
+            user = s.execute(select(User.is_admin).where(User.user_id == user_id)).first()
+            if user is None:
+                return "no such user"
+            if blocked and user.is_admin == 1:
+                return "an admin cannot be blocked"
+            s.execute(update(User).where(User.user_id == user_id).values(is_blocked=1 if blocked else 0))
+        return "OK"
+
+    def active_sessions(self, user_id):
+        with self.db.session() as s:
+            return list(s.execute(
+                select(UserSession.session_id)
+                .where(UserSession.user_id == user_id, UserSession.disconnected_at.is_(None))
+            ).scalars())

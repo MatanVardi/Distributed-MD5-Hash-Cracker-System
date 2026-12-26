@@ -1,7 +1,7 @@
 import hashlib
 import time
 
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 
 from models import Job, User, UserSession
 
@@ -9,6 +9,11 @@ WAITING = "WAITING"
 ASSIGNED = "ASSIGNED"
 DONE = "DONE"
 FOUND = "FOUND"
+MAX_NEW_JOBS = 100_000
+
+
+class ChunkSizeError(Exception):
+    pass
 
 
 class JobManager:
@@ -154,3 +159,47 @@ class JobManager:
         result = {WAITING: 0, ASSIGNED: 0, DONE: 0, FOUND: 0}
         result.update(dict(rows))
         return result
+
+    def set_chunk_size(self, chunk_size):
+        if chunk_size < 1:
+            raise ChunkSizeError("chunk size must be a positive number")
+        with self.db.immediate() as s, s.begin():
+            waiting = s.execute(
+                select(Job.range_start, Job.range_end)
+                .where(Job.target == self.target_hash, Job.status == WAITING).order_by(Job.range_start)
+            ).all()
+            runs = []
+            for start, end in waiting:
+                if runs and runs[-1][1] + 1 == start:
+                    runs[-1][1] = end
+                else:
+                    runs.append([start, end])
+            new_count = sum((end - start) // chunk_size + 1 for start, end in runs)
+            if new_count > MAX_NEW_JOBS:
+                raise ChunkSizeError(f"chunk size {chunk_size} would create {new_count} jobs (limit {MAX_NEW_JOBS})")
+
+            deleted = s.execute(
+                delete(Job).where(Job.target == self.target_hash, Job.status == WAITING)
+            ).rowcount
+            if deleted != len(waiting):
+                raise ChunkSizeError("waiting jobs changed during the update")
+            rows = []
+            for start, end in runs:
+                while start <= end:
+                    part_end = min(start + chunk_size - 1, end)
+                    rows.append({"target": self.target_hash, "range_start": start, "range_end": part_end})
+                    start = part_end + 1
+            if rows:
+                s.execute(insert(Job), rows)
+
+            ranges = s.execute(
+                select(Job.range_start, Job.range_end).where(Job.target == self.target_hash).order_by(Job.range_start)
+            ).all()
+            expected = self.search_start
+            for start, end in ranges:
+                if start != expected:
+                    raise ChunkSizeError(f"hole or overlap at {expected}, nothing was changed")
+                expected = end + 1
+            if expected != self.search_end + 1:
+                raise ChunkSizeError("the ranges do not reach search_end, nothing was changed")
+        return f"{len(waiting)} waiting jobs ({len(runs)} runs) became {len(rows)} jobs of up to {chunk_size:,}"

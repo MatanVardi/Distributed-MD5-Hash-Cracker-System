@@ -532,7 +532,130 @@ def check_client_class_and_blocked():
            f"exit {code}, pool processes left: {0 if gone else len(helpers.pool_workers())}")
 
 
+def admin_setup(name, **overrides):
+    from user_manager import UserManager
+    config, path = helpers.make_config(**overrides)
+    db = Database(config["db_path"])
+    db.init_db()
+    from job_manager import JobManager
+    JobManager(db, config["target_hash"], config["search_start"], config["search_end"], config["chunk_size"], 60)
+    users = UserManager(db)
+    users.register("boss_admin", "admin_pw1", is_admin=1)
+    users.register("plain_user", "plain_pw1")
+    return config, path, db
+
+
+def csrf_of(client):
+    with client.session_transaction() as sess:
+        return sess.get("csrf")
+
+
+def check_admin_web():
+    import admin_web
+    import sqlite3
+    config, path, db = admin_setup("admin")
+    written = []
+    import common.db as common_db
+    original = common_db.Database._on_connect
+
+    def tracing_connect(dbapi_connection, record):
+        original(dbapi_connection, record)
+        dbapi_connection.set_trace_callback(
+            lambda sql: written.append(sql) if sql.split(" ")[0] in ("INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "REPLACE") else None)
+
+    common_db.Database._on_connect = staticmethod(tracing_connect)
+    try:
+        app = admin_web.create_app(config)
+    finally:
+        common_db.Database._on_connect = staticmethod(original)
+    app.testing = True
+    client = app.test_client()
+
+    def snapshot():
+        conn = sqlite3.connect(config["db_path"])
+        data = {t: conn.execute(f"SELECT * FROM {t}").fetchall() for t in ("users", "sessions", "jobs", "commands")}
+        conn.close()
+        return data
+
+    before = snapshot()
+    anon = client.get("/jobs")
+    plain = client.post("/login", data={"username": "plain_user", "password": "plain_pw1"})
+    wrong = client.post("/login", data={"username": "boss_admin", "password": "nope_nope"})
+    inject = client.post("/login", data={"username": "' OR 1=1 --", "password": "' OR 1=1 --"})
+    admin = client.post("/login", data={"username": "boss_admin", "password": "admin_pw1"})
+    pages = {url: client.get(url) for url in ("/users", "/sessions", "/jobs", "/jobs?status=WAITING",
+                                              "/jobs?status=DONE", "/commands")}
+    token = csrf_of(client)
+    salt = sqlite3.connect(config["db_path"]).execute("SELECT salt, password_hash FROM users").fetchone()
+    no_csrf = client.post("/command", data={"command": "SET_CHUNK_SIZE", "argument": "5"})
+    get_command = client.get("/command")
+    sent = [client.post("/command", data={"csrf": token, "command": c, "argument": a})
+            for c, a in (("BLOCK_USER", "2"), ("UNBLOCK_USER", "2"), ("SET_CHUNK_SIZE", "50000000"),
+                         ("BLOCK_USER", "1"), ("SET_CHUNK_SIZE", "0"), ("BLOCK_USER", "999"), ("DROP_ALL", "1"))]
+    after = snapshot()
+    commands = after["commands"]
+    unchanged = all(before[t] == after[t] for t in ("users", "sessions", "jobs"))
+    only_commands = all(" commands " in f" {sql} " or sql.startswith("INSERT INTO commands") for sql in written)
+    text = pages["/users"].get_data(as_text=True)
+    report("admin web: not logged in -> login page, regular user and wrong password and injection rejected",
+           anon.status_code == 302 and "/login" in anon.headers["Location"] and plain.status_code == 401
+           and wrong.status_code == 401 and inject.status_code == 401 and admin.status_code == 302,
+           f"anon {anon.status_code}, regular {plain.status_code}, wrong {wrong.status_code}, injection {inject.status_code}, admin {admin.status_code}")
+    report("admin web: all pages load, users page shows no salt or password_hash",
+           all(r.status_code == 200 for r in pages.values()) and salt[0] not in text and salt[1] not in text
+           and "Checked" in pages["/jobs"].get_data(as_text=True),
+           f"{ {u: r.status_code for u, r in pages.items()} }")
+    report("admin web: POST without csrf -> 400, GET /command -> 405",
+           no_csrf.status_code == 400 and get_command.status_code == 405)
+    report("admin web: only valid commands become rows; admin, 0, unknown user and unknown command are refused",
+           [(c[1], c[2]) for c in commands] == [("BLOCK_USER", 2), ("UNBLOCK_USER", 2), ("SET_CHUNK_SIZE", 50000000)],
+           f"rows {[(c[1], c[2], c[5]) for c in commands]}")
+    report("admin web writes ONLY to commands (tables compared + SQLite trace of every write, including login)",
+           unchanged and only_commands and len(written) == 3, f"writes seen: {[w[:40] for w in written]}")
+
+
+def check_server_commands():
+    from sqlalchemy import insert as sa_insert
+    config, path, db = admin_setup("commands", search_start=1000000000, search_end=1000999999, chunk_size=100000)
+    with db.session() as s, s.begin():
+        s.execute(update(Job).where(Job.range_start == 1000500000).values(status="DONE"))
+    server, log = helpers.start_server_from(path, config["port"])
+    sock, send, recv = helpers.raw_client(config["port"], "victim")
+    send({"type": "REQUEST_WORK"})
+    work = recv()
+    victim_id = db_rows(config["db_path"], "SELECT user_id FROM users WHERE username_hash = ?",
+                        __import__("hashlib").md5(b"user_victim").hexdigest())[0][0]
+    commands = [("BLOCK_USER", victim_id), ("BLOCK_USER", 1), ("UNBLOCK_USER", victim_id),
+                ("SET_CHUNK_SIZE", 0), ("SET_CHUNK_SIZE", 1), ("SET_CHUNK_SIZE", 30000)]
+    with db.session() as s, s.begin():
+        for command, argument in commands:
+            s.execute(sa_insert(Command).values(command=command, argument=argument, created_by=1, created_at=time.time()))
+    blocked_msg = recv(timeout=10)
+    closed = recv(timeout=10)
+    for _ in range(50):
+        if not db_rows(config["db_path"], "SELECT 1 FROM commands WHERE status = 'PENDING'"):
+            break
+        time.sleep(0.2)
+    rows = db_rows(config["db_path"], "SELECT command, argument, status, result, done_at IS NOT NULL FROM commands")
+    for row in rows:
+        print("   ", row)
+    holes, doubles = checklist_queries(config["db_path"], config["target_hash"])
+    statuses = db_rows(config["db_path"], "SELECT status, COUNT(*) FROM jobs GROUP BY status ORDER BY status")
+    victim_job = db_rows(config["db_path"], "SELECT status, attempts FROM jobs WHERE range_start = ?", work["start"])
+    sock.close()
+    server.terminate()
+    expected = ["DONE", "FAILED", "DONE", "FAILED", "FAILED", "DONE"]
+    report("server runs commands: block closes the session and releases the job, admin cannot be blocked",
+           [r[2] for r in rows] == expected and blocked_msg.get("code") == "BLOCKED" and closed is None
+           and rows[0][3] == "closed 1 session(s), released 1 job(s)" and rows[1][3] == "an admin cannot be blocked"
+           and all(r[4] for r in rows), f"client got {blocked_msg.get('code')}, then the connection closed")
+    report("SET_CHUNK_SIZE: 0 and 1 refused, 30000 splits WAITING around the DONE job, no holes or doubles",
+           not holes and not doubles and dict(statuses).get("DONE") == 1, f"statuses {statuses}, released job {victim_job}")
+
+
 CHECKS = {
+    "admin_web": check_admin_web,
+    "server_commands": check_server_commands,
     "client_class": check_client_class_and_blocked,
     "race": check_done_against_reaper,
     "progress_db": check_progress_updates_db,

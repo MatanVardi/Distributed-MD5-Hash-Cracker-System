@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Users</h2>
+<table>
+  <tr><th>user_id</th><th>admin</th><th>blocked</th><th>registered</th><th>last login</th><th></th></tr>
+  {% for row in rows %}
+  <tr>
+    <td>{{ row.user_id }}</td><td>{{ "yes" if row.is_admin else "no" }}</td>
+    <td>{{ "yes" if row.is_blocked else "no" }}</td>
+    <td>{{ row.created_at|when }}</td><td>{{ row.last_login_at|when }}</td>
+    <td>{% with user_id=row.user_id, is_admin=row.is_admin, is_blocked=row.is_blocked %}{% include "_block_buttons.html" %}{% endwith %}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}
