@@ -1,7 +1,6 @@
 DEFAULT_PORT = 50505
 MAX_MESSAGE_SIZE = 4096
 PROTOCOL_VERSION = 1
-PROTOCOL_IP = "127.0.0.1"
 
 def hello(client_name, processes):
     return {

@@ -13,10 +13,11 @@ Python 3.11. Default port 50505.
 
     python server.py
     python client.py
+    python client.py 192.168.1.20 50505
 
 Server settings are at the top of server.py: TARGET_HASH, SEARCH_START, SEARCH_END, CHUNK_SIZE, PORT, SERVER_NAME.
 
-The client asks for the server IP and port (Enter = 127.0.0.1 and 50505).
+The client asks for the server IP and port (Enter = 127.0.0.1 and 50505), or takes them from the command line.
 Other client settings are at the top of client.py: CLIENT_NAME, PROCESSES, MAX_JOBS.
 
 ## Experiments

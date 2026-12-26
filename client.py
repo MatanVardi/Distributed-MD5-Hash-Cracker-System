@@ -3,9 +3,11 @@ import json
 import multiprocessing
 import os
 import socket
+import sys
 
 import message_protocol
 
+DEFAULT_HOST = "127.0.0.1"
 CLIENT_NAME = "md5_client"
 PROCESSES = os.cpu_count()
 MAX_JOBS = None
@@ -132,9 +134,17 @@ class Client:
         print("Disconnected.")
 
 
+def ask_address(argv):
+    if len(argv) >= 3:
+        return argv[1], int(argv[2])
+    host = input(f"Server IP [{DEFAULT_HOST}]: ").strip() or DEFAULT_HOST
+    port_text = input(f"Server port [{message_protocol.DEFAULT_PORT}]: ").strip()
+    port = int(port_text) if port_text else message_protocol.DEFAULT_PORT
+    return host, port
+
+
 if __name__ == "__main__":
-    host = message_protocol.PROTOCOL_IP
-    port = message_protocol.DEFAULT_PORT
+    host, port = ask_address(sys.argv)
 
     with multiprocessing.Pool(PROCESSES) as pool:
         Client(host, port).run(pool)
