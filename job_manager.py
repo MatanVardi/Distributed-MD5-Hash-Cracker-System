@@ -36,13 +36,18 @@ class JobManager:
             if self._found_number is not None:
                 return "STOP", self._found_number
 
+            any_assigned = False
             for job_id, job in self._jobs.items():
                 if job["status"] == WAITING:
                     job["status"] = ASSIGNED
                     job["owner"] = owner
                     job["lease_until"] = time.time() + self.lease_seconds
                     return "WORK", {"job_id": job_id, "start": job["start"], "end": job["end"]}
+                if job["status"] == ASSIGNED:
+                    any_assigned = True
 
+            if any_assigned:
+                return "WAIT", None
             return "NO_MORE_WORK", None
 
     def _held_by(self, job_id, owner):

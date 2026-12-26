@@ -70,6 +70,19 @@ def stop(number):
     return {"version": PROTOCOL_VERSION, "type": "STOP", "number": number}
 
 
+def wait(retry_after_ms):
+    return {"version": PROTOCOL_VERSION, "type": "WAIT", "retry_after_ms": retry_after_ms}
+
+
+def progress(job_id, checked_until):
+    return {
+        "version": PROTOCOL_VERSION,
+        "type": "PROGRESS",
+        "job_id": job_id,
+        "checked_until": checked_until,
+    }
+
+
 def no_more_work():
     return {"version": PROTOCOL_VERSION, "type": "NO_MORE_WORK"}
 

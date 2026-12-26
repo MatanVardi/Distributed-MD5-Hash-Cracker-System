@@ -12,6 +12,7 @@ SEARCH_END = 9999999999
 CHUNK_SIZE = 100000
 LEASE_SECONDS = 60
 REAPER_SECONDS = 1
+RETRY_AFTER_MS = 1000
 PORT = message_protocol.DEFAULT_PORT
 SERVER_NAME = "md5_server"
 
@@ -95,6 +96,8 @@ class Server:
             reply = message_protocol.stop(info)
         elif kind == "NO_MORE_WORK":
             reply = message_protocol.no_more_work()
+        elif kind == "WAIT":
+            reply = message_protocol.wait(RETRY_AFTER_MS)
         else:
             reply = message_protocol.work(
                 format_job_id(info["job_id"]), info["start"], info["end"],

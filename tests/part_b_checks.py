@@ -135,7 +135,57 @@ def check_progress_keeps_lease():
            f"{stranger.get('code')}, {stranger_found.get('code')}")
 
 
+def check_wait_and_end():
+    start = 1000000000
+    server, port, log = helpers.start_server(target_hash=NEVER, search_start=start, search_end=start + 199999)
+    a, send_a, recv_a = helpers.raw_client(port, "a")
+    b, send_b, recv_b = helpers.raw_client(port, "b")
+    c, send_c, recv_c = helpers.raw_client(port, "c")
+    send_a({"type": "REQUEST_WORK"})
+    job_a = recv_a()["job_id"]
+    send_b({"type": "REQUEST_WORK"})
+    recv_b()
+    replies = []
+    send_c({"type": "REQUEST_WORK"})
+    replies.append(recv_c()["type"])
+    send_a({"type": "DONE", "job_id": job_a, "checked": 100000})
+    send_c({"type": "REQUEST_WORK"})
+    replies.append(recv_c()["type"])
+    b.close()
+    time.sleep(0.5)
+    send_c({"type": "REQUEST_WORK"})
+    work = recv_c()
+    replies.append(work["type"])
+    send_c({"type": "DONE", "job_id": work["job_id"], "checked": 100000})
+    send_c({"type": "REQUEST_WORK"})
+    replies.append(recv_c()["type"])
+    a.close()
+    c.close()
+    server.terminate()
+    report("WAIT while others hold jobs, NO_MORE_WORK only when all are DONE",
+           replies == ["WAIT", "WAIT", "WORK", "NO_MORE_WORK"], f"replies to c: {replies}")
+
+
+def check_client_handles_wait():
+    start = 1000000000
+    server, port, log = helpers.start_server(target_hash=NEVER, search_start=start, search_end=start + 99999,
+                                             lease_seconds=3)
+    silent, send_s, recv_s = helpers.raw_client(port, "silent")
+    send_s({"type": "REQUEST_WORK"})
+    recv_s()
+    client, client_log = helpers.start_client(port, "waiter")
+    code = client.wait(timeout=60)
+    silent.close()
+    server.terminate()
+    text = open(client_log, encoding="utf-8").read()
+    report("client waits retry_after_ms after WAIT and asks again",
+           code == 0 and text.count('"type":"WAIT"') >= 2 and '"NO_MORE_WORK"' in text and '"type":"DONE"' in text,
+           f"WAIT received {text.count(chr(34) + 'type' + chr(34) + ':' + chr(34) + 'WAIT')} times, then WORK, DONE, NO_MORE_WORK, exit {code}")
+
+
 CHECKS = {
+    "wait": check_wait_and_end,
+    "client_wait": check_client_handles_wait,
     "lock": check_lock_many_threads,
     "three": check_three_clients,
     "killed": check_killed_client,

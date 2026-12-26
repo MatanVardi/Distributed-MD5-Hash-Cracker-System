@@ -4,6 +4,7 @@ import multiprocessing
 import os
 import socket
 import sys
+import time
 
 import message_protocol
 
@@ -113,7 +114,10 @@ class Client:
         jobs_done = 0
         while MAX_JOBS is None or jobs_done < MAX_JOBS:
             self.send_message(message_protocol.request_work())
-            reply = self.receive_message(["WORK", "STOP", "NO_MORE_WORK"])
+            reply = self.receive_message(["WORK", "WAIT", "STOP", "NO_MORE_WORK"])
+            if reply is not None and reply["type"] == "WAIT":
+                time.sleep(reply["retry_after_ms"] / 1000)
+                continue
             if reply is None or reply["type"] != "WORK":
                 break
 
