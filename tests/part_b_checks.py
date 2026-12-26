@@ -251,7 +251,51 @@ def check_send_lock():
            with_lock == 0, f"broken lines with lock: {with_lock}, without lock (demo): {without_lock}")
 
 
+def check_found_stops_everyone():
+    start, chunk = 1000000000, 50_000_000
+    number = start + chunk + 30_000_000
+    target = hashlib.md5(str(number).encode()).hexdigest()
+    server, port, log = helpers.start_server(target_hash=target, search_start=start, chunk_size=chunk)
+    clients = [helpers.start_client(port, f"f{i}") for i in range(3)]
+    count = 0
+    while any(proc.poll() is None for proc, _ in clients):
+        count = max(count, len(helpers.pool_workers()))
+    codes = [proc.wait(timeout=300) for proc, _ in clients]
+    time.sleep(1)
+    server.terminate()
+    texts = [open(path, encoding="utf-8").read() for _, path in clients]
+    got_stop = sum('"type":"STOP"' in t for t in texts)
+    mid_job = sum("Stopped in the middle of a job." in t for t in texts)
+    finished = sum("All worker processes finished." in t for t in texts)
+    gone = helpers.workers_gone()
+    report("one client finds the number: all clients get STOP and every process ends",
+           got_stop == 3 and finished == 3 and codes == [0, 0, 0] and count > 0 and gone,
+           f"STOP in {got_stop}/3 clients, {mid_job} stopped mid-job, {count} pool processes seen at once, "
+           f"pool processes left after exit: {0 if gone else len(helpers.pool_workers())}, exit codes {codes}")
+
+
+def check_progress_real_client():
+    start, chunk = 1000000000, 150_000_000
+    server, port, log = helpers.start_server(target_hash=NEVER, search_start=start,
+                                             search_end=start + chunk - 1, chunk_size=chunk, lease_seconds=3)
+    t0 = time.time()
+    client, client_log = helpers.start_client(port, "long")
+    code = client.wait(timeout=600)
+    took = time.time() - t0
+    server.terminate()
+    text = open(client_log, encoding="utf-8").read()
+    events = helpers.server_events(log)
+    expired = [m for c, k, m in events if k == "expired"]
+    progress = sum(1 for c, k, m in events if k == "<-" and m.get("type") == "PROGRESS")
+    report("real client: job longer than its lease, PROGRESS keeps it",
+           code == 0 and took > 6 and progress >= 2 and not expired and "UNKNOWN_JOB" not in text
+           and '"NO_MORE_WORK"' in text,
+           f"job took {took:.1f} s with a 3 s lease, {progress} PROGRESS messages, {len(expired)} expired")
+
+
 CHECKS = {
+    "found": check_found_stops_everyone,
+    "progress_real": check_progress_real_client,
     "stop": check_stop_for_everyone,
     "send_lock": check_send_lock,
     "wait": check_wait_and_end,

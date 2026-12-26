@@ -1,6 +1,5 @@
 import json
 import os
-import random
 import re
 import socket
 import subprocess
@@ -13,7 +12,11 @@ TMP = tempfile.mkdtemp(prefix="md5_tests_")
 
 
 def free_port():
-    return random.randint(52000, 59000)
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
 
 
 def start_server(**kwargs):
@@ -49,10 +52,40 @@ def kill_tree(proc):
 def child_pids(pid):
     out = subprocess.run(
         ["powershell", "-NoProfile", "-Command",
-         f"(Get-CimInstance Win32_Process -Filter 'ParentProcessId={pid}').ProcessId"],
+         "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }"],
+        capture_output=True, text=True,
+    ).stdout
+    children = {}
+    for line in out.split("\n"):
+        parts = line.split()
+        if len(parts) == 2:
+            children.setdefault(int(parts[1]), []).append(int(parts[0]))
+    found = []
+    todo = [pid]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            found.append(child)
+            todo.append(child)
+    return found
+
+
+def pool_workers():
+    out = subprocess.run(
+        ["powershell", "-NoProfile", "-Command",
+         "Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+         "Where-Object { $_.CommandLine -like '*multiprocessing*' } | ForEach-Object { $_.ProcessId }"],
         capture_output=True, text=True,
     ).stdout
     return [int(x) for x in out.split()]
+
+
+def workers_gone(timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        if not pool_workers():
+            return True
+        time.sleep(0.5)
+    return False
 
 
 def pid_alive(pid):
