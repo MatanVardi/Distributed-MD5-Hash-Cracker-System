@@ -20,7 +20,15 @@ def report(name, ok, detail=""):
 
 
 def check_lock_many_threads():
-    jm = JobManager(NEVER, 1000, 1000 + 30 * 10 - 1, 10, 60)
+    import os
+    from common.db import Database
+    from user_manager import UserManager
+    db = Database(os.path.join(helpers.TMP, "lock.db"))
+    db.init_db()
+    users = UserManager(db)
+    users.register("lock_user", "secret1")
+    sessions = [users.login("lock_user", "secret1", "127.0.0.1", i, "t", 1)[1] for i in range(50)]
+    jm = JobManager(db, NEVER, 1000, 1000 + 30 * 10 - 1, 10, 60)
     got = []
     barrier = threading.Barrier(50)
 
@@ -30,7 +38,7 @@ def check_lock_many_threads():
         if kind == "WORK":
             got.append(info["job_id"])
 
-    threads = [threading.Thread(target=worker, args=(i,)) for i in range(50)]
+    threads = [threading.Thread(target=worker, args=(sid,)) for sid in sessions]
     for t in threads:
         t.start()
     for t in threads:

@@ -1,6 +1,9 @@
 import hashlib
-import threading
 import time
+
+from sqlalchemy import func, insert, select, update
+
+from models import Job, User, UserSession
 
 WAITING = "WAITING"
 ASSIGNED = "ASSIGNED"
@@ -9,111 +12,145 @@ FOUND = "FOUND"
 
 
 class JobManager:
-    def __init__(self, target_hash, search_start, search_end, chunk_size, lease_seconds):
+    def __init__(self, db, target_hash, search_start, search_end, chunk_size, lease_seconds):
+        self.db = db
         self.target_hash = target_hash
+        self.search_start = search_start
+        self.search_end = search_end
         self.lease_seconds = lease_seconds
-        self._lock = threading.Lock()
-        self._jobs = {}
-        self._found_number = None
+        self.created = self._create_missing_jobs(chunk_size)
+        self.recovered = self._recover()
 
-        job_id = 1
-        start = search_start
-        while start <= search_end:
-            end = min(start + chunk_size - 1, search_end)
-            self._jobs[job_id] = {
-                "start": start,
-                "end": end,
-                "status": WAITING,
-                "owner": None,
-                "lease_until": None,
-                "attempts": 0,
-            }
-            job_id += 1
-            start = end + 1
+    def _create_missing_jobs(self, chunk_size):
+        with self.db.immediate() as s, s.begin():
+            exists = s.execute(select(Job.job_id).where(Job.target == self.target_hash).limit(1)).first()
+            if exists:
+                return 0
+            rows = []
+            start = self.search_start
+            while start <= self.search_end:
+                end = min(start + chunk_size - 1, self.search_end)
+                rows.append({"target": self.target_hash, "range_start": start, "range_end": end})
+                start = end + 1
+            s.execute(insert(Job), rows)
+            return len(rows)
+
+    def _recover(self):
+        with self.db.session() as s, s.begin():
+            return s.execute(
+                update(Job)
+                .where(Job.target == self.target_hash, Job.status == ASSIGNED)
+                .values(status=WAITING, session_id=None, lease_until=None, attempts=Job.attempts + 1)
+            ).rowcount
+
+    def _touch(self, s, session_id, now):
+        s.execute(update(UserSession).where(UserSession.session_id == session_id).values(last_seen_at=now))
 
     def assign(self, owner):
-        with self._lock:
-            if self._found_number is not None:
-                return "STOP", self._found_number
+        now = time.time()
+        with self.db.immediate() as s, s.begin():
+            found_number = s.execute(
+                select(Job.found_number).where(Job.target == self.target_hash, Job.status == FOUND).limit(1)
+            ).scalar()
+            if found_number is not None:
+                return "STOP", found_number
 
-            any_assigned = False
-            for job_id, job in self._jobs.items():
-                if job["status"] == WAITING:
-                    job["status"] = ASSIGNED
-                    job["owner"] = owner
-                    job["lease_until"] = time.time() + self.lease_seconds
-                    return "WORK", {"job_id": job_id, "start": job["start"], "end": job["end"]}
-                if job["status"] == ASSIGNED:
-                    any_assigned = True
+            blocked = s.execute(
+                select(User.is_blocked).join(UserSession, UserSession.user_id == User.user_id)
+                .where(UserSession.session_id == owner)
+            ).scalar()
+            if blocked != 0:
+                return "BLOCKED", None
 
-            if any_assigned:
+            job = s.execute(
+                select(Job.job_id, Job.range_start, Job.range_end)
+                .where(Job.target == self.target_hash, Job.status == WAITING)
+                .order_by(Job.range_start).limit(1)
+            ).first()
+            if job is not None:
+                changed = s.execute(
+                    update(Job).where(Job.job_id == job.job_id, Job.status == WAITING)
+                    .values(status=ASSIGNED, session_id=owner, assigned_at=now, lease_until=now + self.lease_seconds)
+                ).rowcount
+                if changed == 1:
+                    self._touch(s, owner, now)
+                    return "WORK", {"job_id": job.job_id, "start": job.range_start, "end": job.range_end}
+
+            assigned = s.execute(
+                select(Job.job_id).where(Job.target == self.target_hash, Job.status == ASSIGNED).limit(1)
+            ).first()
+            if assigned is not None:
                 return "WAIT", None
             return "NO_MORE_WORK", None
 
-    def _held_by(self, job_id, owner):
-        job = self._jobs.get(job_id)
-        if job is None or job["status"] != ASSIGNED or job["owner"] != owner:
-            return None
-        return job
-
-    def _back_to_waiting(self, job):
-        job["status"] = WAITING
-        job["owner"] = None
-        job["lease_until"] = None
-        job["attempts"] += 1
+    def _held(self, job_id, owner):
+        return (Job.job_id == job_id, Job.session_id == owner, Job.status == ASSIGNED)
 
     def progress(self, job_id, owner):
-        with self._lock:
-            job = self._held_by(job_id, owner)
-            if job is None:
-                return False
-            job["lease_until"] = time.time() + self.lease_seconds
-            return True
+        now = time.time()
+        with self.db.session() as s, s.begin():
+            changed = s.execute(
+                update(Job).where(*self._held(job_id, owner)).values(lease_until=now + self.lease_seconds)
+            ).rowcount
+            self._touch(s, owner, now)
+            return changed == 1
 
     def release(self, owner):
-        with self._lock:
-            released = []
-            for job_id, job in self._jobs.items():
-                if job["status"] == ASSIGNED and job["owner"] == owner:
-                    self._back_to_waiting(job)
-                    released.append(job_id)
-            return released
+        with self.db.session() as s, s.begin():
+            return list(s.execute(
+                update(Job).where(Job.session_id == owner, Job.status == ASSIGNED)
+                .values(status=WAITING, session_id=None, lease_until=None, attempts=Job.attempts + 1)
+                .returning(Job.job_id)
+            ).scalars())
 
     def release_expired(self):
-        with self._lock:
-            now = time.time()
-            expired = []
-            for job_id, job in self._jobs.items():
-                if job["status"] == ASSIGNED and job["lease_until"] < now:
-                    expired.append((job_id, job["owner"]))
-                    self._back_to_waiting(job)
-            return expired
+        now = time.time()
+        with self.db.immediate() as s, s.begin():
+            expired = s.execute(
+                select(Job.job_id, Job.session_id)
+                .where(Job.target == self.target_hash, Job.status == ASSIGNED, Job.lease_until < now)
+            ).all()
+            released = []
+            for job_id, owner in expired:
+                changed = s.execute(
+                    update(Job).where(*self._held(job_id, owner), Job.lease_until < now)
+                    .values(status=WAITING, session_id=None, lease_until=None, attempts=Job.attempts + 1)
+                ).rowcount
+                if changed == 1:
+                    released.append((job_id, owner))
+            return released
 
     def done(self, job_id, owner):
-        with self._lock:
-            job = self._held_by(job_id, owner)
-            if job is None:
-                return False
-            job["status"] = DONE
-            job["owner"] = None
-            return True
+        now = time.time()
+        with self.db.session() as s, s.begin():
+            changed = s.execute(
+                update(Job).where(*self._held(job_id, owner)).values(status=DONE, finished_at=now, lease_until=None)
+            ).rowcount
+            self._touch(s, owner, now)
+            return changed == 1
 
     def found(self, job_id, owner, number):
-        with self._lock:
-            job = self._held_by(job_id, owner)
+        now = time.time()
+        with self.db.immediate() as s, s.begin():
+            job = s.execute(select(Job.range_start, Job.range_end).where(*self._held(job_id, owner))).first()
             if job is None:
                 return "UNKNOWN_JOB"
-            if not job["start"] <= number <= job["end"]:
+            if not job.range_start <= number <= job.range_end:
                 return "INVALID_RESULT"
             if hashlib.md5(str(number).encode("utf-8")).hexdigest() != self.target_hash:
                 return "INVALID_RESULT"
-            job["status"] = FOUND
-            self._found_number = number
-            return "OK"
+            changed = s.execute(
+                update(Job).where(*self._held(job_id, owner))
+                .values(status=FOUND, found_number=number, finished_at=now, lease_until=None)
+            ).rowcount
+            self._touch(s, owner, now)
+            return "OK" if changed == 1 else "UNKNOWN_JOB"
 
     def counts(self):
-        with self._lock:
-            result = {WAITING: 0, ASSIGNED: 0, DONE: 0, FOUND: 0}
-            for job in self._jobs.values():
-                result[job["status"]] += 1
-            return result
+        with self.db.session() as s:
+            rows = s.execute(
+                select(Job.status, func.count()).where(Job.target == self.target_hash).group_by(Job.status)
+            ).all()
+        result = {WAITING: 0, ASSIGNED: 0, DONE: 0, FOUND: 0}
+        result.update(dict(rows))
+        return result

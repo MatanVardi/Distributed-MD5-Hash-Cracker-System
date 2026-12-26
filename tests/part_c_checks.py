@@ -19,8 +19,8 @@ RESULTS = []
 
 
 def report(name, ok, detail=""):
-    RESULTS.append((name, ok))
     ok = bool(ok)
+    RESULTS.append((name, ok))
     print(f"{'PASS' if ok else 'FAIL'}  {name}  {detail}")
 
 
@@ -353,7 +353,154 @@ def check_create_admin():
            code == 0 and rows == [(1,)] and "ask_secret=getpass.getpass" in source, f"{out.getvalue().strip()} rows {rows}")
 
 
+HOLES_SQL = """SELECT prev_end, range_start FROM (
+    SELECT range_start, LAG(range_end) OVER (ORDER BY range_start) AS prev_end
+    FROM jobs WHERE target = ?)
+WHERE prev_end IS NOT NULL AND range_start <> prev_end + 1"""
+DOUBLE_SQL = """SELECT range_start, COUNT(*) FROM jobs
+WHERE target = ?
+GROUP BY range_start HAVING COUNT(*) > 1"""
+NEVER = "0" * 32
+
+
+def checklist_queries(db_path, target):
+    return db_rows(db_path, HOLES_SQL, target), db_rows(db_path, DOUBLE_SQL, target)
+
+
+def job_setup(name, jobs=30, lease=60, sessions=2):
+    from job_manager import JobManager
+    from user_manager import UserManager
+    db, path = temp_db(name)
+    users = UserManager(db)
+    users.register("job_user", "secret1")
+    sids = [users.login("job_user", "secret1", "127.0.0.1", i, "t", 1)[1] for i in range(sessions)]
+    jm = JobManager(db, NEVER, 1000, 1000 + jobs * 10 - 1, 10, lease)
+    return db, path, jm, sids
+
+
+def check_done_against_reaper():
+    db, path, jm, (sid, _) = job_setup("race", jobs=40, lease=0.05)
+    wins = {"done": 0, "reaper": 0}
+    bad = []
+    for _ in range(40):
+        job_id = jm.assign(sid)[1]["job_id"]
+        attempts = db_rows(path, "SELECT attempts FROM jobs WHERE job_id = ?", job_id)[0][0]
+        time.sleep(0.07)
+        barrier = threading.Barrier(2)
+        result = {}
+
+        def finisher():
+            barrier.wait()
+            result["done"] = jm.done(job_id, sid)
+
+        def reaper():
+            barrier.wait()
+            jm.release_expired()
+
+        threads = [threading.Thread(target=finisher), threading.Thread(target=reaper)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        row = db_rows(path, "SELECT status, attempts FROM jobs WHERE job_id = ?", job_id)[0]
+        expected = ("DONE", attempts) if result["done"] else ("WAITING", attempts + 1)
+        wins["done" if result["done"] else "reaper"] += 1
+        if row != expected:
+            bad.append((job_id, row, expected))
+    report("DONE racing the reaper on the same job: exactly one of them changes it",
+           not bad, f"40 rounds: DONE won {wins['done']}, reaper won {wins['reaper']}, wrong rows {bad[:3]}")
+
+
+def check_progress_updates_db():
+    db, path, jm, (sid, _) = job_setup("progress", lease=5)
+    job_id = jm.assign(sid)[1]["job_id"]
+    before = db_rows(path, "SELECT lease_until FROM jobs WHERE job_id = ?", job_id)[0][0]
+    seen_before = db_rows(path, "SELECT last_seen_at FROM sessions WHERE session_id = ?", sid)[0][0]
+    time.sleep(1.1)
+    ok = jm.progress(job_id, sid)
+    after = db_rows(path, "SELECT lease_until FROM jobs WHERE job_id = ?", job_id)[0][0]
+    seen_after = db_rows(path, "SELECT last_seen_at FROM sessions WHERE session_id = ?", sid)[0][0]
+    report("PROGRESS moves lease_until forward and updates last_seen_at",
+           ok and after - before >= 1 and seen_after > seen_before, f"lease_until +{after - before:.1f} s")
+
+
+def check_same_user_two_sessions():
+    db, path, jm, (first, second) = job_setup("twosessions")
+    job_a = jm.assign(first)[1]["job_id"]
+    job_b = jm.assign(second)[1]["job_id"]
+    released = jm.release(first)
+    rows = db_rows(path, "SELECT job_id, status, session_id FROM jobs WHERE job_id IN (?, ?) ORDER BY job_id", job_a, job_b)
+    report("same user on two machines: one disconnect releases only that session's job",
+           released == [job_a] and rows == [(job_a, "WAITING", None), (job_b, "ASSIGNED", second)], f"{rows}")
+
+
+def check_jobs_in_db_many_clients():
+    start, end = 1000000000, 1003999999
+    server, port, log = helpers.start_server(search_start=start, search_end=end, chunk_size=100000, lease_seconds=3)
+    db_path = os.path.join(helpers.TMP, f"test_{port}.db")
+    clients = [helpers.start_client(port, f"w{i}") for i in range(3)]
+    victim, _ = helpers.start_client(port, "victim")
+    silent, send_s, recv_s = helpers.raw_client(port, "silent")
+    send_s({"type": "REQUEST_WORK"})
+    silent_job = recv_s()["job_id"]
+    victim_job = None
+    for _ in range(100):
+        rows = db_rows(db_path, "SELECT j.job_id FROM jobs j JOIN sessions s ON j.session_id = s.session_id "
+                                "WHERE s.client_name = 'md5_client' AND j.status = 'ASSIGNED' ORDER BY j.job_id DESC")
+        if len(rows) >= 4:
+            break
+        time.sleep(0.1)
+    helpers.kill_tree(victim)
+    for proc, _ in clients:
+        proc.wait(timeout=600)
+    silent.close()
+    server.terminate()
+    status = db_rows(db_path, "SELECT status, COUNT(*) FROM jobs GROUP BY status")
+    retried = db_rows(db_path, "SELECT job_id, attempts FROM jobs WHERE attempts > 0 ORDER BY job_id")
+    holes, doubles = checklist_queries(db_path, NEVER)
+    silent_id = int(silent_job[4:])
+    ok = (status == [("DONE", 40)] and not holes and not doubles and len(retried) >= 2
+          and (silent_id, 1) in retried and all(a == 1 for _, a in retried))
+    report("3 clients + 1 killed + 1 silent work to the end: all 40 jobs DONE, both checklist queries empty",
+           ok, f"status {status}, jobs retried (job_id, attempts): {retried}, holes {holes}, doubles {doubles}")
+
+
+def check_restart_continues():
+    start = 1000000000
+    config, path = helpers.make_config(search_start=start, search_end=start + 999999, chunk_size=100000)
+    port, db_path = config["port"], config["db_path"]
+    server, log = helpers.start_server_from(path, port, "restart.log")
+    first, _ = helpers.start_client(port, "before", max_jobs=3)
+    first.wait(timeout=120)
+    silent, send_s, recv_s = helpers.raw_client(port, "held")
+    send_s({"type": "REQUEST_WORK"})
+    held = recv_s()["job_id"]
+    helpers.kill_tree(server)
+    time.sleep(0.5)
+    before = db_rows(db_path, "SELECT job_id, status, attempts FROM jobs WHERE job_id <= 4 ORDER BY job_id")
+    open_sessions = db_rows(db_path, "SELECT COUNT(*) FROM sessions WHERE disconnected_at IS NULL")[0][0]
+    server, log = helpers.start_server_from(path, port, "restart.log")
+    after_start = db_rows(db_path, "SELECT job_id, status, attempts FROM jobs WHERE job_id <= 4 ORDER BY job_id")
+    still_open = db_rows(db_path, "SELECT COUNT(*) FROM sessions WHERE disconnected_at IS NULL")[0][0]
+    second, second_log = helpers.start_client(port, "after", max_jobs=1)
+    second.wait(timeout=120)
+    server.terminate()
+    first_work = next(line for line in open(second_log, encoding="utf-8") if "'type': 'WORK'" in line)
+    count = db_rows(db_path, "SELECT COUNT(*) FROM jobs")[0][0]
+    print(f"   before restart: {before}, open sessions {open_sessions}")
+    print(f"   after restart:  {after_start}, open sessions {still_open}")
+    report("server killed after 3 jobs and restarted: continues from job 4, held job back to WAITING, sessions closed",
+           held == "job-000004" and after_start[3] == (4, "WAITING", 1) and still_open == 0
+           and "'job_id': 'job-000004'" in first_work and count == 10,
+           f"first job after restart: job-000004, jobs in db {count} (not created twice)")
+
+
 CHECKS = {
+    "race": check_done_against_reaper,
+    "progress_db": check_progress_updates_db,
+    "two_sessions": check_same_user_two_sessions,
+    "many_clients": check_jobs_in_db_many_clients,
+    "restart": check_restart_continues,
     "register": check_register_and_login,
     "blocked_login": check_blocked_login,
     "version": check_version_and_order,

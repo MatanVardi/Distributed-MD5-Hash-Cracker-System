@@ -213,3 +213,31 @@
 - כל בדיקות חלק ב עברו שוב, עם לקוחות שנרשמים ומתחברים.
 
 **תקלה אמיתית (בבדיקה):** בדיקת `secrets` מצאה את "alice_secret" בלוג ובמסד. בדקנו בלוג וראינו שזה ה־`client_name` מה־HELLO, כי בבדיקה נתנו לשם התצוגה ולשם המשתמש אותו ערך. שם התצוגה גלוי לפי המפרט: הוא נשמר ב־sessions כדי שהמנהל ידע מי זה. תיקנו את הבדיקה, כך שתשתמש בשם תצוגה אחר.
+
+## שלב C5: משימות במסד, כמה לקוחות והתאוששות
+
+**מה נבנה (`job_manager.py`):** הממשק של `JobManager` נשאר אותו דבר: `assign`,‏ `progress`,‏ `done`,‏ `found`,‏ `release`,‏ `release_expired` ו־`counts`. בפנים, במקום מילון בזיכרון, יש עכשיו טבלת `jobs`. אין יותר משתנה כמו `next_start`: "איפה עצרנו" היא שאילתה. בעלי משימה הוא `session_id`.
+
+| אירוע | מה קורה במסד | פונקציה |
+|---|---|---|
+| השרת עולה | אם אין משימות לחתימה הזו, כל הטווחים נכנסים בטרנזקציה אחת (executemany). כל ASSIGNED חוזר ל־WAITING עם `attempts+1`, וכל חיבור פתוח נסגר | `_create_missing_jobs`, `_recover`, `UserManager.close_open_sessions` |
+| REQUEST_WORK | בתוך `BEGIN IMMEDIATE`: בודקים אם כבר יש FOUND (אז STOP), בודקים `is_blocked` של המשתמש, בוחרים את ה־WAITING הראשון לפי `range_start` ומסמנים אותו ASSIGNED עם `session_id`,‏ `assigned_at` ו־`lease_until`. אם אין WAITING אבל יש ASSIGNED, התשובה WAIT. אחרת NO_MORE_WORK | `assign` |
+| DONE | ‏`UPDATE ... WHERE job_id=? AND session_id=? AND status='ASSIGNED'`. אם `rowcount` הוא 0, השרת עונה UNKNOWN_JOB | `done` |
+| PROGRESS | אותו תנאי, מעדכן `lease_until`. בנוסף `last_seen_at` בחיבור | `progress`, `_touch` |
+| FOUND | בודקים שהמספר בטווח המשימה ושה־MD5 שלו נכון, ואז FOUND עם `found_number`, שוב עם אותו תנאי ו־rowcount | `found` |
+| ניתוק | כל ASSIGNED של החיבור חוזר ל־WAITING, ‏`session_id=NULL`,‏ `attempts+1` | `release` (נקרא ב־finally של ה־Thread) |
+| ‏reaper | ‏ASSIGNED ש־`lease_until < now` חוזר ל־WAITING עם `attempts+1`. כל UPDATE כולל את המצב, את החיבור ואת `lease_until` | `release_expired` |
+
+**למה תנאי ו־rowcount בכל UPDATE:** ‏DONE וה־reaper יכולים לרוץ על אותה משימה באותו רגע. בגלל התנאי `status='ASSIGNED' AND session_id=?`, רק הראשון ישנה שורה. השני יקבל `rowcount = 0` ויֵדע שהוא הפסיד.
+
+**איזה טרנזקציה איפה:** כל פעולה שקודם קוראת ואחר כך כותבת (`assign`,‏ `found`,‏ `release_expired` ו־`login`) רצה ב־`db.immediate()`. פעולה שמתחילה ישר ב־UPDATE (‏`done`,‏ `progress` ו־`release`) רצה ב־`db.session()` רגיל, כי ה־UPDATE עצמו לוקח את נעילת הכתיבה.
+
+**בדיקות:**
+- `lock` (בקובץ של חלק ב, עכשיו עם מסד): חמישים Threads קראו ל־`assign` באותו רגע. כל אחת מ־30 המשימות ניתנה פעם אחת.
+- `race`: ‏40 סבבים שבהם DONE וה־reaper יוצאים יחד (Barrier) על אותה משימה. פעם אחת DONE ניצח 11 פעמים, ופעם אחרת 3. בכל הסבבים השורה הייתה נכונה: DONE עם אותו attempts, או WAITING עם attempts+1.
+- `progress_db`: ‏`lease_until` זז קדימה, ו־`last_seen_at` התעדכן.
+- `two_sessions`: אותו משתמש בשני חיבורים. ניתוק של אחד שחרר רק את המשימה שלו.
+- `many_clients`: שלושה לקוחות, לקוח אחד שנהרג ולקוח אחד שותק. כל 40 המשימות הסתיימו כ־DONE. המשימות של הנהרג ושל השותק קיבלו `attempts = 1`. שתי שאילתות הבדיקה מפרק 9 בצ׳קליסט החזירו 0 שורות.
+- `restart`: לקוח עשה 3 משימות, לקוח אחר החזיק את משימה 4, והשרת נהרג. אחרי הפעלה מחדש: משימה 4 חזרה ל־WAITING עם `attempts = 1`, החיבור הפתוח נסגר, הלקוח הבא קיבל את job-000004, ונשארו 10 משימות במסד (לא נוצרו פעמיים).
+
+**תקלה אמיתית (בבדיקה):** בגרסה הראשונה של `race`, ה־reaper שחרר את כל 40 המשימות לפני ש־DONE התחיל, כך שלא היה באמת מרוץ ("DONE won 0"). בגרסה השנייה הבדיקה נכשלה, כי משימה שה־reaper החזיר חזרה בסבב הבא (היא ה־WAITING עם הטווח הנמוך ביותר), ולכן המצב הסופי לא התאים לסבב. הפתרון: בכל סבב יוצאים יחד על משימה אחת, ובודקים את השורה מיד אחרי הסבב.

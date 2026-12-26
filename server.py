@@ -38,11 +38,13 @@ class Server:
         self.db.init_db()
         self.users = UserManager(self.db)
         self.jobs = JobManager(
-            config["target_hash"], config["search_start"], config["search_end"],
+            self.db, config["target_hash"], config["search_start"], config["search_end"],
             config["chunk_size"], config["lease_seconds"],
         )
         closed = self.users.close_open_sessions()
-        log(f"Closed {closed} sessions left open by the last run")
+        log(f"Created {self.jobs.created} jobs, returned {self.jobs.recovered} ASSIGNED jobs to WAITING, "
+            f"closed {closed} open sessions")
+        log(f"Jobs: {self.jobs.counts()}")
 
         self.connections = {}
         self.connections_lock = threading.Lock()
@@ -91,6 +93,9 @@ class Server:
 
     def handle_request_work(self, conn, name, session_id):
         kind, info = self.jobs.assign(session_id)
+        if kind == "BLOCKED":
+            self.send(conn, name, p.ERROR, code=p.BLOCKED, message="this user is blocked")
+            return False
         if kind == "STOP":
             self.send(conn, name, p.STOP, number=info)
         elif kind == "NO_MORE_WORK":
@@ -100,6 +105,7 @@ class Server:
         else:
             self.send(conn, name, p.WORK, job_id=p.format_job_id(info["job_id"]), start=info["start"],
                       end=info["end"], target_hash=self.target_hash, lease_seconds=self.lease_seconds)
+        return True
 
     def handle_progress(self, conn, name, session_id, message):
         if not self.jobs.progress(p.parse_job_id(message["job_id"]), session_id):
@@ -179,7 +185,8 @@ class Server:
                     self.send(conn, name, p.ERROR, code=p.NOT_LOGGED_IN, message="login first")
 
                 elif msg_type == p.REQUEST_WORK:
-                    self.handle_request_work(conn, name, state["session_id"])
+                    if not self.handle_request_work(conn, name, state["session_id"]):
+                        return
 
                 elif msg_type == p.PROGRESS:
                     self.handle_progress(conn, name, state["session_id"], message)
