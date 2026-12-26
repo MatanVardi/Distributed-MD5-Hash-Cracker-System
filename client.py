@@ -223,8 +223,8 @@ def ask_address(argv):
     return host, port
 
 
-if __name__ == "__main__":
-    host, port = ask_address(sys.argv)
+def main(argv):
+    host, port = ask_address(argv)
 
     stop_event = multiprocessing.Event()
     results = multiprocessing.Queue()
@@ -235,3 +235,7 @@ if __name__ == "__main__":
         pool.close()
         pool.join()
         print("All worker processes finished.")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

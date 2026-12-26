@@ -34,14 +34,11 @@ def start_server(**kwargs):
     return proc, port, log_path
 
 
-def start_client(port, name, extra_env=None):
+def start_client(port, name, max_jobs=None):
     log_path = os.path.join(TMP, f"client_{name}_{port}.log")
-    env = dict(os.environ, **(extra_env or {}))
     log = open(log_path, "w", encoding="utf-8")
-    proc = subprocess.Popen(
-        [sys.executable, "-u", "client.py", "127.0.0.1", str(port)],
-        stdout=log, stderr=subprocess.STDOUT, cwd=ROOT, env=env,
-    )
+    code = f"import client; client.MAX_JOBS = {max_jobs!r}; client.main(['client.py', '127.0.0.1', '{port}'])"
+    proc = subprocess.Popen([sys.executable, "-u", "-c", code], stdout=log, stderr=subprocess.STDOUT, cwd=ROOT)
     return proc, log_path
 
 

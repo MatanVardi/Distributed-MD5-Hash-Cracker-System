@@ -293,7 +293,46 @@ def check_progress_real_client():
            f"job took {took:.1f} s with a 3 s lease, {progress} PROGRESS messages, {len(expired)} expired")
 
 
+def jobs_in(log_path, kind):
+    return [m["job_id"] for c, k, m in helpers.server_events(log_path) if k == "->" and m.get("type") == kind]
+
+
+def check_part_a_flow():
+    server, port, log = helpers.start_server(search_start=1010100000, search_end=1010102000, chunk_size=1000)
+    client, client_log = helpers.start_client(port, "vector")
+    code = client.wait(timeout=120)
+    server.terminate()
+    text = open(client_log, encoding="utf-8").read()
+    report("Part A test vector: one client finds 1010101010",
+           code == 0 and '"number":1010101010' in text and '"type":"STOP"' in text, f"exit {code}")
+
+    server, port, log = helpers.start_server(target_hash="6797b015231191ea9da108912165cdf0",
+                                             search_start=1000000000, chunk_size=100000)
+    client, client_log = helpers.start_client(port, "exp1")
+    code = client.wait(timeout=120)
+    server.terminate()
+    text = open(client_log, encoding="utf-8").read()
+    report("Part A experiment 1: DONE, DONE, FOUND in the third job",
+           code == 0 and text.count('"type":"DONE"') == 2 and '"job_id":"job-000003","number":1000201234' in text,
+           f"{text.count(chr(34) + 'type' + chr(34) + ':' + chr(34) + 'DONE')} DONE, then FOUND 1000201234 in job-000003")
+
+    server, port, log = helpers.start_server(target_hash="a7709d792b82ae2d16ccdbbdde7bf30f",
+                                             search_start=1000000000, chunk_size=100000)
+    first, first_log = helpers.start_client(port, "exp2a", max_jobs=3)
+    first.wait(timeout=120)
+    second, second_log = helpers.start_client(port, "exp2b")
+    code = second.wait(timeout=120)
+    server.terminate()
+    first_jobs = [line for line in open(first_log, encoding="utf-8") if '"type":"WORK"' in line]
+    second_text = open(second_log, encoding="utf-8").read()
+    report("Part A experiment 2: second client continues from job 4 and finds 1000804321",
+           len(first_jobs) == 3 and '"job_id":"job-000004"' in second_text
+           and '"job_id":"job-000001"' not in second_text and '"number":1000804321' in second_text and code == 0,
+           f"first client did {len(first_jobs)} jobs, second started at job-000004")
+
+
 CHECKS = {
+    "part_a": check_part_a_flow,
     "found": check_found_stops_everyone,
     "progress_real": check_progress_real_client,
     "stop": check_stop_for_everyone,
