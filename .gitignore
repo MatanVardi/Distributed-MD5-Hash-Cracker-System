@@ -43,4 +43,5 @@ logs/
 *.sqlite
 
 # --- Assignment files ---
-*.html
+תרגיל*.html
+צ׳קליסט*.html
