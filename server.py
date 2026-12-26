@@ -1,9 +1,9 @@
-import json
 import socket
 import threading
 import time
 
-import message_protocol
+import protocol as p
+from common.log import describe, log
 from job_manager import JobManager
 
 TARGET_HASH = "3fd5c2a0df1ce9dc01f0698adc57c72b"
@@ -13,26 +13,8 @@ CHUNK_SIZE = 100000
 LEASE_SECONDS = 60
 REAPER_SECONDS = 1
 RETRY_AFTER_MS = 1000
-PORT = message_protocol.DEFAULT_PORT
+PORT = p.DEFAULT_PORT
 SERVER_NAME = "md5_server"
-
-FIELDS = {
-    "HELLO": {"client_name": str, "processes": int},
-    "REQUEST_WORK": {},
-    "PROGRESS": {"job_id": str, "checked_until": int},
-    "DONE": {"job_id": str, "checked": int},
-    "FOUND": {"job_id": str, "number": int, "calculated_hash": str},
-}
-
-
-def format_job_id(job_id):
-    return f"job-{job_id:06d}"
-
-
-def parse_job_id(text):
-    if text.startswith("job-") and text[4:].isdigit():
-        return int(text[4:])
-    return None
 
 
 class Server:
@@ -57,144 +39,125 @@ class Server:
         self.connections_lock = threading.Lock()
         self.next_conn_id = 1
 
-    def check_message(self, line):
-        if len(line) + 1 > message_protocol.MAX_MESSAGE_SIZE:
-            return None, message_protocol.error("INVALID_MESSAGE", "message too long")
+    def send(self, conn, name, msg_type, **fields):
+        msg = p.make_message(msg_type, **fields)
+        log(f"{name} -> {describe(msg)}")
+        conn.send_message(msg)
 
-        try:
-            message = json.loads(line)
-        except ValueError:
-            return None, message_protocol.error("INVALID_JSON", "could not parse JSON")
+    def handle_hello(self, conn, name, message):
+        log(f"{name} Client '{message['client_name']}' will use {message['processes']} processes")
+        self.send(conn, name, p.WELCOME, server_name=self.name, algorithm=self.algorithm,
+                  target_hash=self.target_hash)
 
-        if type(message) is not dict:
-            return None, message_protocol.error("INVALID_MESSAGE", "message must be a JSON object")
-        if "version" not in message:
-            return None, message_protocol.error("INVALID_MESSAGE", "missing field: version")
-        if message["version"] != message_protocol.PROTOCOL_VERSION:
-            return None, message_protocol.error("UNSUPPORTED_VERSION", "only version 1 is supported")
-        if message.get("type") not in FIELDS:
-            return None, message_protocol.error("INVALID_MESSAGE", f"unknown type: {message.get('type')}")
-
-        for field, field_type in FIELDS[message["type"]].items():
-            if field not in message:
-                return None, message_protocol.error("INVALID_MESSAGE", f"missing field: {field}")
-            if type(message[field]) is not field_type:
-                return None, message_protocol.error("INVALID_MESSAGE", f"wrong type for field: {field}")
-
-        if message["type"] == "HELLO" and not 1 <= len(message["client_name"]) <= 40:
-            return None, message_protocol.error("INVALID_MESSAGE", "client_name must be 1-40 chars")
-
-        return message, None
-
-    def handle_hello(self, conn, message):
-        message_protocol.log(f"{conn.name} Client '{message['client_name']}' will use {message['processes']} processes")
-        conn.send(message_protocol.welcome(self.name, self.algorithm, self.target_hash))
-
-    def handle_request_work(self, conn, conn_id):
+    def handle_request_work(self, conn, name, conn_id):
         kind, info = self.jobs.assign(conn_id)
         if kind == "STOP":
-            reply = message_protocol.stop(info)
+            self.send(conn, name, p.STOP, number=info)
         elif kind == "NO_MORE_WORK":
-            reply = message_protocol.no_more_work()
+            self.send(conn, name, p.NO_MORE_WORK)
         elif kind == "WAIT":
-            reply = message_protocol.wait(RETRY_AFTER_MS)
+            self.send(conn, name, p.WAIT, retry_after_ms=RETRY_AFTER_MS)
         else:
-            reply = message_protocol.work(
-                format_job_id(info["job_id"]), info["start"], info["end"],
-                self.target_hash, self.lease_seconds,
-            )
-        conn.send(reply)
+            self.send(conn, name, p.WORK, job_id=p.format_job_id(info["job_id"]), start=info["start"],
+                      end=info["end"], target_hash=self.target_hash, lease_seconds=self.lease_seconds)
 
-    def handle_progress(self, conn, conn_id, message):
-        job_id = parse_job_id(message["job_id"])
-        if job_id is None or not self.jobs.progress(job_id, conn_id):
-            conn.send(message_protocol.error("UNKNOWN_JOB", "No such job"))
+    def handle_progress(self, conn, name, conn_id, message):
+        if not self.jobs.progress(p.parse_job_id(message["job_id"]), conn_id):
+            self.send(conn, name, p.ERROR, code=p.UNKNOWN_JOB, message="No such job")
 
-    def handle_done(self, conn, conn_id, message):
-        job_id = parse_job_id(message["job_id"])
-        if job_id is None or not self.jobs.done(job_id, conn_id):
-            conn.send(message_protocol.error("UNKNOWN_JOB", "No such job"))
+    def handle_done(self, conn, name, conn_id, message):
+        if not self.jobs.done(p.parse_job_id(message["job_id"]), conn_id):
+            self.send(conn, name, p.ERROR, code=p.UNKNOWN_JOB, message="No such job")
 
-    def handle_found(self, conn, conn_id, message):
-        job_id = parse_job_id(message["job_id"])
+    def handle_found(self, conn, name, conn_id, message):
         number = message["number"]
-        result = "UNKNOWN_JOB" if job_id is None else self.jobs.found(job_id, conn_id, number)
+        result = self.jobs.found(p.parse_job_id(message["job_id"]), conn_id, number)
 
         if result == "OK":
-            message_protocol.log(f"{conn.name} found {number}, sending STOP to everyone")
+            log(f"{name} found {number}, sending STOP to everyone")
             self.broadcast_stop(number)
         elif result == "UNKNOWN_JOB":
-            conn.send(message_protocol.error("UNKNOWN_JOB", "No such job"))
+            self.send(conn, name, p.ERROR, code=p.UNKNOWN_JOB, message="No such job")
         else:
-            conn.send(message_protocol.error("INVALID_RESULT", f"{number} is not the answer"))
+            self.send(conn, name, p.ERROR, code=p.INVALID_RESULT, message=f"{number} is not the answer")
 
     def broadcast_stop(self, number):
         with self.connections_lock:
-            targets = list(self.connections.values())
-        for target in targets:
+            targets = list(self.connections.items())
+        for conn_id, target in targets:
             try:
-                target.send(message_protocol.stop(number))
+                self.send(target, f"[{conn_id}]", p.STOP, number=number)
             except OSError:
                 pass
 
     def handle_client(self, conn, conn_id):
+        name = f"[{conn_id}]"
         try:
-            self.serve_client(conn, conn_id)
+            self.serve_client(conn, name, conn_id)
         finally:
             with self.connections_lock:
                 self.connections.pop(conn_id, None)
             for job_id in self.jobs.release(conn_id):
-                message_protocol.log(f"{conn.name} released {format_job_id(job_id)}")
+                log(f"{name} released {p.format_job_id(job_id)}")
             conn.close()
 
-    def serve_client(self, conn, conn_id):
+    def serve_client(self, conn, name, conn_id):
         said_hello = False
 
         while True:
-            line = conn.receive_line()
-            if line is None:
-                message_protocol.log(f"{conn.name} Client disconnected.")
-                break
+            try:
+                message = conn.receive()
+            except p.ProtocolError as error:
+                self.send(conn, name, p.ERROR, code=error.code, message=error.message)
+                if not said_hello or error.message == "message too long":
+                    return
+                continue
 
-            message, error = self.check_message(line)
+            if message is None:
+                log(f"{name} Client disconnected.")
+                return
+            log(f"{name} <- {describe(message)}")
 
-            if error is not None:
-                conn.send(error)
-                if not said_hello or len(line) >= message_protocol.MAX_MESSAGE_SIZE:
-                    break
+            try:
+                if message["type"] == p.HELLO:
+                    if not 1 <= len(message["client_name"]) <= 40:
+                        raise p.ProtocolError(p.INVALID_MESSAGE, "client_name must be 1-40 chars")
+                    self.handle_hello(conn, name, message)
+                    said_hello = True
 
-            elif message["type"] == "HELLO":
-                self.handle_hello(conn, message)
-                said_hello = True
+                elif not said_hello:
+                    self.send(conn, name, p.ERROR, code=p.INVALID_MESSAGE, message="HELLO must be the first message")
+                    return
 
-            elif not said_hello:
-                conn.send(message_protocol.error("INVALID_MESSAGE", "HELLO must be the first message"))
-                break
+                elif message["type"] == p.REQUEST_WORK:
+                    self.handle_request_work(conn, name, conn_id)
 
-            elif message["type"] == "REQUEST_WORK":
-                self.handle_request_work(conn, conn_id)
+                elif message["type"] == p.PROGRESS:
+                    self.handle_progress(conn, name, conn_id, message)
 
-            elif message["type"] == "PROGRESS":
-                self.handle_progress(conn, conn_id, message)
+                elif message["type"] == p.DONE:
+                    self.handle_done(conn, name, conn_id, message)
 
-            elif message["type"] == "DONE":
-                self.handle_done(conn, conn_id, message)
+                elif message["type"] == p.FOUND:
+                    self.handle_found(conn, name, conn_id, message)
 
-            else:
-                self.handle_found(conn, conn_id, message)
+                else:
+                    raise p.ProtocolError(p.INVALID_MESSAGE, f"unexpected type: {message['type']}")
+            except p.ProtocolError as error:
+                self.send(conn, name, p.ERROR, code=error.code, message=error.message)
 
     def reaper(self):
         while True:
             time.sleep(REAPER_SECONDS)
             for job_id, owner in self.jobs.release_expired():
-                message_protocol.log(f"[{owner}] expired {format_job_id(job_id)}")
+                log(f"[{owner}] expired {p.format_job_id(job_id)}")
 
     def run(self):
         server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server_socket.bind(("0.0.0.0", self.port))
         server_socket.listen()
-        message_protocol.log("Server is listening")
+        log("Server is listening")
         threading.Thread(target=self.reaper, daemon=True).start()
 
         while True:
@@ -202,9 +165,9 @@ class Server:
             with self.connections_lock:
                 conn_id = self.next_conn_id
                 self.next_conn_id += 1
-                conn = message_protocol.Connection(client_socket, f"[{conn_id}]")
+                conn = p.Connection(client_socket)
                 self.connections[conn_id] = conn
-            message_protocol.log(f"\n{conn.name} Client connected from {client_address}")
+            log(f"\n[{conn_id}] Client connected from {client_address}")
             threading.Thread(target=self.handle_client, args=(conn, conn_id), daemon=True).start()
 
 

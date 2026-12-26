@@ -1,5 +1,4 @@
 import hashlib
-import json
 import multiprocessing
 import os
 import queue
@@ -8,7 +7,8 @@ import sys
 import threading
 import time
 
-import message_protocol
+import protocol as p
+from common.log import describe, log
 
 DEFAULT_HOST = "127.0.0.1"
 CLIENT_NAME = "md5_client"
@@ -89,17 +89,20 @@ class Client:
         self.conn = None
         self.inbox = queue.Queue()
 
+    def send(self, msg_type, **fields):
+        msg = p.make_message(msg_type, **fields)
+        log(f" -> {describe(msg)}")
+        self.conn.send_message(msg)
+
     def listen(self):
         while True:
-            line = self.conn.receive_line()
-            message = None
-            if line is not None:
-                try:
-                    message = json.loads(line)
-                except ValueError:
-                    print("Server sent invalid JSON.")
-                if type(message) is not dict or message.get("version") != message_protocol.PROTOCOL_VERSION:
-                    message = None
+            try:
+                message = self.conn.receive()
+            except p.ProtocolError as error:
+                print(f"Server sent a bad message: {error}")
+                message = None
+            if message is not None:
+                log(f" <- {describe(message)}")
             if message is None:
                 self.stop_event.set()
                 self.inbox.put(None)
@@ -153,7 +156,7 @@ class Client:
                         found = number
 
             if not self.stop_event.is_set() and time.monotonic() - last_progress >= progress_every:
-                self.conn.send(message_protocol.progress(job_id, start + max(checked - 1, 0)))
+                self.send(p.PROGRESS, job_id=job_id, checked_until=start + max(checked - 1, 0))
                 last_progress = time.monotonic()
 
         if found is not None:
@@ -168,7 +171,7 @@ class Client:
         except OSError as error:
             print(f"Could not connect to {self.host}:{self.port}: {error}")
             return
-        self.conn = message_protocol.Connection(sock)
+        self.conn = p.Connection(sock)
         print(f"Connected to {self.host}:{self.port}")
         listener = threading.Thread(target=self.listen, daemon=True)
         listener.start()
@@ -184,14 +187,14 @@ class Client:
             print("Disconnected.")
 
     def talk(self):
-        self.conn.send(message_protocol.hello(CLIENT_NAME, PROCESSES))
+        self.send(p.HELLO, client_name=CLIENT_NAME, processes=PROCESSES)
         reply = self.wait_for(["WELCOME"])
         if reply is None or reply["type"] == "ERROR":
             return
 
         jobs_done = 0
         while MAX_JOBS is None or jobs_done < MAX_JOBS:
-            self.conn.send(message_protocol.request_work())
+            self.send(p.REQUEST_WORK)
             reply = self.wait_for(["WORK", "WAIT", "STOP", "NO_MORE_WORK"])
             if reply is not None and reply["type"] == "WAIT":
                 if self.stop_event.wait(reply["retry_after_ms"] / 1000):
@@ -203,10 +206,10 @@ class Client:
             status, value = self.work_on(reply)
 
             if status == "DONE":
-                self.conn.send(message_protocol.done(reply["job_id"], value))
+                self.send(p.DONE, job_id=reply["job_id"], checked=value)
                 jobs_done += 1
             elif status == "FOUND":
-                self.conn.send(message_protocol.found(reply["job_id"], value, md5_of(value)))
+                self.send(p.FOUND, job_id=reply["job_id"], number=value, calculated_hash=md5_of(value))
                 self.wait_for(["STOP"])
                 break
             else:
@@ -218,8 +221,8 @@ def ask_address(argv):
     if len(argv) >= 3:
         return argv[1], int(argv[2])
     host = input(f"Server IP [{DEFAULT_HOST}]: ").strip() or DEFAULT_HOST
-    port_text = input(f"Server port [{message_protocol.DEFAULT_PORT}]: ").strip()
-    port = int(port_text) if port_text else message_protocol.DEFAULT_PORT
+    port_text = input(f"Server port [{p.DEFAULT_PORT}]: ").strip()
+    port = int(port_text) if port_text else p.DEFAULT_PORT
     return host, port
 
 

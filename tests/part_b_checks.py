@@ -1,5 +1,4 @@
 import hashlib
-import json
 import sys
 import threading
 import time
@@ -10,6 +9,8 @@ sys.path.insert(0, helpers.ROOT)
 from job_manager import JobManager
 
 NEVER = "0" * 32
+WAIT_TEXT = "'type': 'WAIT'"
+DONE_TEXT = "'type': 'DONE'"
 RESULTS = []
 
 
@@ -181,8 +182,8 @@ def check_client_handles_wait():
     server.terminate()
     text = open(client_log, encoding="utf-8").read()
     report("client waits retry_after_ms after WAIT and asks again",
-           code == 0 and text.count('"type":"WAIT"') >= 2 and '"NO_MORE_WORK"' in text and '"type":"DONE"' in text,
-           f"WAIT received {text.count(chr(34) + 'type' + chr(34) + ':' + chr(34) + 'WAIT')} times, then WORK, DONE, NO_MORE_WORK, exit {code}")
+           code == 0 and text.count("'type': 'WAIT'") >= 2 and "'NO_MORE_WORK'" in text and "'type': 'DONE'" in text,
+           f"WAIT received {text.count(WAIT_TEXT)} times, then WORK, DONE, NO_MORE_WORK, exit {code}")
 
 
 def check_stop_for_everyone():
@@ -219,9 +220,11 @@ class SlowSocket:
 
 
 def mixed_lines(conn, sock):
+    import protocol
+
     def sender(tag):
         for _ in range(40):
-            conn.send({"version": 1, "type": "ERROR", "code": tag, "message": "x" * 500})
+            conn.send(protocol.ERROR, code=tag, message="x" * 500)
     threads = [threading.Thread(target=sender, args=(t,)) for t in "AB"]
     for t in threads:
         t.start()
@@ -230,23 +233,21 @@ def mixed_lines(conn, sock):
     bad = 0
     for line in bytes(sock.out).split(b"\n")[:-1]:
         try:
-            json.loads(line)
-        except ValueError:
+            protocol.decode_message(line)
+        except protocol.ProtocolError:
             bad += 1
     return bad
 
 
 def check_send_lock():
-    import message_protocol
     import contextlib
-    import io
-    with contextlib.redirect_stdout(io.StringIO()):
-        sock = SlowSocket()
-        with_lock = mixed_lines(message_protocol.Connection(sock), sock)
-        sock = SlowSocket()
-        conn = message_protocol.Connection(sock)
-        conn.send_lock = contextlib.nullcontext()
-        without_lock = mixed_lines(conn, sock)
+    import protocol
+    sock = SlowSocket()
+    with_lock = mixed_lines(protocol.Connection(sock), sock)
+    sock = SlowSocket()
+    conn = protocol.Connection(sock)
+    conn._send_lock = contextlib.nullcontext()
+    without_lock = mixed_lines(conn, sock)
     report("two threads send on one connection: send_lock keeps messages whole",
            with_lock == 0, f"broken lines with lock: {with_lock}, without lock (demo): {without_lock}")
 
@@ -264,7 +265,7 @@ def check_found_stops_everyone():
     time.sleep(1)
     server.terminate()
     texts = [open(path, encoding="utf-8").read() for _, path in clients]
-    got_stop = sum('"type":"STOP"' in t for t in texts)
+    got_stop = sum("'type': 'STOP'" in t for t in texts)
     mid_job = sum("Stopped in the middle of a job." in t for t in texts)
     finished = sum("All worker processes finished." in t for t in texts)
     gone = helpers.workers_gone()
@@ -289,7 +290,7 @@ def check_progress_real_client():
     progress = sum(1 for c, k, m in events if k == "<-" and m.get("type") == "PROGRESS")
     report("real client: job longer than its lease, PROGRESS keeps it",
            code == 0 and took > 6 and progress >= 2 and not expired and "UNKNOWN_JOB" not in text
-           and '"NO_MORE_WORK"' in text,
+           and "'NO_MORE_WORK'" in text,
            f"job took {took:.1f} s with a 3 s lease, {progress} PROGRESS messages, {len(expired)} expired")
 
 
@@ -304,7 +305,7 @@ def check_part_a_flow():
     server.terminate()
     text = open(client_log, encoding="utf-8").read()
     report("Part A test vector: one client finds 1010101010",
-           code == 0 and '"number":1010101010' in text and '"type":"STOP"' in text, f"exit {code}")
+           code == 0 and "'number': 1010101010" in text and "'type': 'STOP'" in text, f"exit {code}")
 
     server, port, log = helpers.start_server(target_hash="6797b015231191ea9da108912165cdf0",
                                              search_start=1000000000, chunk_size=100000)
@@ -313,8 +314,8 @@ def check_part_a_flow():
     server.terminate()
     text = open(client_log, encoding="utf-8").read()
     report("Part A experiment 1: DONE, DONE, FOUND in the third job",
-           code == 0 and text.count('"type":"DONE"') == 2 and '"job_id":"job-000003","number":1000201234' in text,
-           f"{text.count(chr(34) + 'type' + chr(34) + ':' + chr(34) + 'DONE')} DONE, then FOUND 1000201234 in job-000003")
+           code == 0 and text.count("'type': 'DONE'") == 2 and "'job_id': 'job-000003', 'number': 1000201234" in text,
+           f"{text.count(DONE_TEXT)} DONE, then FOUND 1000201234 in job-000003")
 
     server, port, log = helpers.start_server(target_hash="a7709d792b82ae2d16ccdbbdde7bf30f",
                                              search_start=1000000000, chunk_size=100000)
@@ -323,11 +324,11 @@ def check_part_a_flow():
     second, second_log = helpers.start_client(port, "exp2b")
     code = second.wait(timeout=120)
     server.terminate()
-    first_jobs = [line for line in open(first_log, encoding="utf-8") if '"type":"WORK"' in line]
+    first_jobs = [line for line in open(first_log, encoding="utf-8") if "'type': 'WORK'" in line]
     second_text = open(second_log, encoding="utf-8").read()
     report("Part A experiment 2: second client continues from job 4 and finds 1000804321",
-           len(first_jobs) == 3 and '"job_id":"job-000004"' in second_text
-           and '"job_id":"job-000001"' not in second_text and '"number":1000804321' in second_text and code == 0,
+           len(first_jobs) == 3 and "'job_id': 'job-000004'" in second_text
+           and "'job_id': 'job-000001'" not in second_text and "'number': 1000804321" in second_text and code == 0,
            f"first client did {len(first_jobs)} jobs, second started at job-000004")
 
 

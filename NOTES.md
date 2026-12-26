@@ -120,3 +120,23 @@
 
 ### תצפית על מהירות (לא תקלה בקוד)
 בסביבה שבה הרצנו את הבדיקות, ‏Process אחד בודק בערך 0.65 מיליון מספרים בשנייה. גם עם 4, ‏10 או 20 Processes, המהירות הכוללת נעצרת בערך ב־2.3 מיליון מספרים בשנייה, כלומר האצה של פי 3.3–3.7 בלבד. זה קרה באותה מידה גם בקוד הישן של חלק א (`search_parallel` עם `starmap`), ולכן זה לא בגלל השינויים בלקוח. נראה שהסביבה מגבילה את המעבד לתהליכים שהופעלו ממנה (ה־affinity מלא, כל 20 המעבדים). **צריך למדוד שוב בטרמינל רגיל** (`python timing.py`) ולצלם את מנהל המשימות.
+
+# חלק ג
+
+## שלב C1: ‏protocol.py
+
+**מה נבנה:**
+- `protocol.py`: מילאנו את השלד של המורה. לא שינינו אף שם, קבוע, ‏`REQUIRED_FIELDS` או חתימה. השינוי היחיד מחוץ לגופי הפונקציות הוא `import socket`, שנדרש ל־`close`.
+  - `validate_message` בודקת לפי הסדר שבתיעוד: מילון, ואז גרסה, ואז סוג, ואז שדות. הבדיקה היא `type(x) is not int` ולא `isinstance`, כי ב־Python ‏`True` נחשב גם `int`, ואסור ש־`processes=True` יעבור.
+  - `Connection.receive`: צוברים בתים ב־`self._buffer` עד שמגיע `\n`. מה שנשאר אחרי השורה נשאר ב־buffer לקריאה הבאה. כך הודעה שמגיעה בכמה חלקים מתקבלת שלמה, ושתי הודעות ב־recv אחד נקראות אחת אחרי השנייה. אם יש 4096 בתים בלי `\n`, נזרק ProtocolError עם INVALID_MESSAGE.
+  - `Connection.send_message`: ‏`sendall` בתוך `_send_lock`.
+  - `Connection.close`: קודם `shutdown` ואז `close`, כדי ש־Thread שתקוע ב־`recv` על אותו socket יתעורר. זה נדרש כשהשרת חוסם משתמש מ־Thread אחר (C7).
+- `message_protocol.py` נקרא עכשיו `protocol_v1.py`. הוא נשאר לתיעוד בלבד, ואף קובץ לא מייבא אותו.
+- `server.py` ו־`client.py` משתמשים רק ב־`protocol.Connection` ו־`make_message`. כל ההודעות בגרסה 2.
+- `common/log.py`: הפונקציה `log` מדפיסה בתוך Lock, ו־`describe` מציגה הודעה ושמה `***` במקום `username` ו־`password`. כך שם משתמש וסיסמה לא מופיעים אף פעם בפלט.
+
+**בדיקות:**
+- `python test_protocol.py`: ‏`Ran 20 tests ... OK`.
+- הודעת HELLO בגרסה 1 קיבלה `ERROR UNSUPPORTED_VERSION`.
+- כל 17 בדיקות חלק ב עברו שוב, הפעם עם פרוטוקול גרסה 2.
+- חיפוש בקוד: מחוץ ל־`protocol.py` אין `recv`,‏ `sendall`,‏ `json.dumps` או `json.loads`. (‏`self.send` בשרת ובלקוח היא פונקציה שלנו, שקוראת ל־`make_message` ול־`Connection.send_message`.)

@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import re
@@ -95,7 +96,7 @@ def server_events(log_path):
     for line in open(log_path, encoding="utf-8", errors="replace"):
         m = re.match(r"\[(\d+)\] (->|<-) (\{.*\})\s*$", line)
         if m:
-            events.append((int(m.group(1)), m.group(2), json.loads(m.group(3))))
+            events.append((int(m.group(1)), m.group(2), ast.literal_eval(m.group(3))))
         m = re.match(r"\[(\d+)\] (released|expired) (job-\d+)", line)
         if m:
             events.append((int(m.group(1)), m.group(2), {"job_id": m.group(3)}))
@@ -134,7 +135,7 @@ def raw_client(port, name="raw"):
     buf = [b""]
 
     def send(msg):
-        sock.sendall((json.dumps(dict({"version": 1}, **msg)) + "\n").encode())
+        sock.sendall((json.dumps(dict({"version": 2}, **msg)) + "\n").encode())
 
     def recv(timeout=10):
         sock.settimeout(timeout)
