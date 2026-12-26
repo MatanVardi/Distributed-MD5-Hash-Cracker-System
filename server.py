@@ -1,13 +1,15 @@
-import hashlib
 import json
 import socket
+import threading
 
 import message_protocol
+from job_manager import JobManager
 
 TARGET_HASH = "3fd5c2a0df1ce9dc01f0698adc57c72b"
 SEARCH_START = 1000000000
 SEARCH_END = 9999999999
 CHUNK_SIZE = 100000
+LEASE_SECONDS = 60
 PORT = message_protocol.DEFAULT_PORT
 SERVER_NAME = "md5_server"
 
@@ -19,46 +21,37 @@ FIELDS = {
 }
 
 
-class Server:
-    def __init__(self):
+def format_job_id(job_id):
+    return f"job-{job_id:06d}"
 
+
+def parse_job_id(text):
+    if text.startswith("job-") and text[4:].isdigit():
+        return int(text[4:])
+    return None
+
+
+class Server:
+    def __init__(
+        self,
+        target_hash=TARGET_HASH,
+        search_start=SEARCH_START,
+        search_end=SEARCH_END,
+        chunk_size=CHUNK_SIZE,
+        lease_seconds=LEASE_SECONDS,
+        port=PORT,
+    ):
         self.name = SERVER_NAME
         self.algorithm = "md5"
-        self.target_hash = TARGET_HASH
+        self.target_hash = target_hash
+        self.lease_seconds = lease_seconds
+        self.port = port
 
-        self.range_end = SEARCH_END
-        self.range_start = SEARCH_START
-        self.chunk_size = CHUNK_SIZE
-        self.lease_seconds = 60
+        self.jobs = JobManager(target_hash, search_start, search_end, chunk_size, lease_seconds)
 
-        self.jobs = {}
-        self.next_job_id = 1
-        self.found = None
-
-        self.buffer = b""
-
-    def send_message(self, sock, message):
-        data = json.dumps(message, separators=(",", ":")) + "\n"
-        print(f"  -> {data.strip()}")
-        sock.sendall(data.encode("utf-8"))
-
-    def receive_message(self, sock):
-        while b"\n" not in self.buffer:
-            if len(self.buffer) >= message_protocol.MAX_MESSAGE_SIZE:
-                line = self.buffer
-                self.buffer = b""
-                return line
-            try:
-                data = sock.recv(4096)
-            except OSError:
-                return None
-            if not data:
-                return None
-            self.buffer += data
-
-        line, _, self.buffer = self.buffer.partition(b"\n")
-        print(f"  <- {line.decode('utf-8', errors='replace')}")
-        return line
+        self.connections = {}
+        self.connections_lock = threading.Lock()
+        self.next_conn_id = 1
 
     def check_message(self, line):
         if len(line) + 1 > message_protocol.MAX_MESSAGE_SIZE:
@@ -89,117 +82,90 @@ class Server:
 
         return message, None
 
-    def handle_hello(self, sock, message):
-        print(f"Client '{message['client_name']}' will use {message['processes']} processes")
-        self.send_message(
-            sock, message_protocol.welcome(self.name, self.algorithm, self.target_hash)
-        )
+    def handle_hello(self, conn, message):
+        message_protocol.log(f"{conn.name} Client '{message['client_name']}' will use {message['processes']} processes")
+        conn.send(message_protocol.welcome(self.name, self.algorithm, self.target_hash))
 
-    def handle_request_work(self, sock, message):
-        if self.found is not None:
-            reply = message_protocol.stop(self.found)
-
-        elif self.range_start > self.range_end:
+    def handle_request_work(self, conn, conn_id):
+        kind, info = self.jobs.assign(conn_id)
+        if kind == "STOP":
+            reply = message_protocol.stop(info)
+        elif kind == "NO_MORE_WORK":
             reply = message_protocol.no_more_work()
-
         else:
-            start = self.range_start
-            end = min(start + self.chunk_size - 1, self.range_end)
-            self.range_start = end + 1
-
-            job_id = f"job-{self.next_job_id:06d}"
-            self.next_job_id += 1
-
-            self.jobs[job_id] = {"start": start, "end": end, "status": "assigned"}
             reply = message_protocol.work(
-                job_id, start, end, self.target_hash, self.lease_seconds
+                format_job_id(info["job_id"]), info["start"], info["end"],
+                self.target_hash, self.lease_seconds,
             )
+        conn.send(reply)
 
-        self.send_message(sock, reply)
+    def handle_done(self, conn, conn_id, message):
+        job_id = parse_job_id(message["job_id"])
+        if job_id is None or not self.jobs.done(job_id, conn_id):
+            conn.send(message_protocol.error("UNKNOWN_JOB", "No such job"))
 
-    def handle_done(self, sock, message):
-        job = self.jobs.get(message["job_id"])
-        if job is None:
-            self.send_message(sock, message_protocol.error("UNKNOWN_JOB", "No such job"))
-            return
-
-        job["status"] = "done"
-
-    def handle_found(self, sock, message):
-        job = self.jobs.get(message["job_id"])
+    def handle_found(self, conn, conn_id, message):
+        job_id = parse_job_id(message["job_id"])
         number = message["number"]
+        result = "UNKNOWN_JOB" if job_id is None else self.jobs.found(job_id, conn_id, number)
 
-        if job is None:
-            self.send_message(sock, message_protocol.error("UNKNOWN_JOB", "No such job"))
-            return
-
-        if not job["start"] <= number <= job["end"]:
-            self.send_message(
-                sock, message_protocol.error("INVALID_RESULT", f"{number} is not in the job range")
-            )
-            return
-
-        calculated = hashlib.md5(str(number).encode("utf-8")).hexdigest()
-
-        if calculated == self.target_hash:
-            job["status"] = "found"
-            self.found = number
-            self.send_message(sock, message_protocol.stop(number))
-
+        if result == "OK":
+            conn.send(message_protocol.stop(number))
+        elif result == "UNKNOWN_JOB":
+            conn.send(message_protocol.error("UNKNOWN_JOB", "No such job"))
         else:
-            self.send_message(
-                sock, message_protocol.error("INVALID_RESULT", f"{number} is not the answer")
-            )
+            conn.send(message_protocol.error("INVALID_RESULT", f"{number} is not the answer"))
 
-    def handle_client(self, sock):
-        self.buffer = b""
+    def handle_client(self, conn, conn_id):
         said_hello = False
 
         while True:
-            line = self.receive_message(sock)
+            line = conn.receive_line()
             if line is None:
-                print("Client disconnected.")
+                message_protocol.log(f"{conn.name} Client disconnected.")
                 break
 
             message, error = self.check_message(line)
 
             if error is not None:
-                self.send_message(sock, error)
+                conn.send(error)
                 if not said_hello or len(line) >= message_protocol.MAX_MESSAGE_SIZE:
                     break
 
             elif message["type"] == "HELLO":
-                self.handle_hello(sock, message)
+                self.handle_hello(conn, message)
                 said_hello = True
 
             elif not said_hello:
-                self.send_message(
-                    sock, message_protocol.error("INVALID_MESSAGE", "HELLO must be the first message")
-                )
+                conn.send(message_protocol.error("INVALID_MESSAGE", "HELLO must be the first message"))
                 break
 
             elif message["type"] == "REQUEST_WORK":
-                self.handle_request_work(sock, message)
+                self.handle_request_work(conn, conn_id)
 
             elif message["type"] == "DONE":
-                self.handle_done(sock, message)
+                self.handle_done(conn, conn_id, message)
 
             else:
-                self.handle_found(sock, message)
+                self.handle_found(conn, conn_id, message)
 
-        sock.close()
+        conn.close()
 
     def run(self):
         server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server_socket.bind(("0.0.0.0", PORT))
+        server_socket.bind(("0.0.0.0", self.port))
         server_socket.listen()
-        print("Server is listening")
+        message_protocol.log("Server is listening")
 
         while True:
             (client_socket, client_address) = server_socket.accept()
-            print(f"\nClient connected from {client_address}")
-            self.handle_client(client_socket)
+            with self.connections_lock:
+                conn_id = self.next_conn_id
+                self.next_conn_id += 1
+            conn = message_protocol.Connection(client_socket, f"[{conn_id}]")
+            message_protocol.log(f"\n{conn.name} Client connected from {client_address}")
+            threading.Thread(target=self.handle_client, args=(conn, conn_id), daemon=True).start()
 
 
 if __name__ == "__main__":

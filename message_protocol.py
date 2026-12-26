@@ -1,6 +1,16 @@
+import json
+import threading
+
 DEFAULT_PORT = 50505
 MAX_MESSAGE_SIZE = 4096
 PROTOCOL_VERSION = 1
+
+_print_lock = threading.Lock()
+
+
+def log(text):
+    with _print_lock:
+        print(text, flush=True)
 
 def hello(client_name, processes):
     return {
@@ -71,3 +81,39 @@ def error(code, message):
         "code": code,
         "message": message,
     }
+
+
+class Connection:
+    def __init__(self, sock, name=""):
+        self.sock = sock
+        self.name = name
+        self.buffer = b""
+
+    def send(self, message):
+        data = json.dumps(message, separators=(",", ":")) + "\n"
+        log(f"{self.name} -> {data.strip()}")
+        self.sock.sendall(data.encode("utf-8"))
+
+    def receive_line(self):
+        while b"\n" not in self.buffer:
+            if len(self.buffer) >= MAX_MESSAGE_SIZE:
+                line = self.buffer
+                self.buffer = b""
+                return line
+            try:
+                data = self.sock.recv(4096)
+            except OSError:
+                return None
+            if not data:
+                return None
+            self.buffer += data
+
+        line, _, self.buffer = self.buffer.partition(b"\n")
+        log(f"{self.name} <- {line.decode('utf-8', errors='replace')}")
+        return line
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
