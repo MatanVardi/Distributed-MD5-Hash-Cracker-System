@@ -154,3 +154,34 @@
 - בעלייה הודפס: `Clients can connect to: 192.168.1.221 54009`.
 - בדיקות חלק ב (`part_a`,‏ `three`,‏ `silent`,‏ `stop`) עברו, כשכל שרת עולה מקובץ קונפיגורציה זמני.
 - חיפוש בקוד: אין חתימה, טווח, פורט או קובץ מסד כתובים ב־`server.py`,‏ `client.py` או `job_manager.py`. בלקוח יש רק ברירת מחדל ללחיצה על Enter (‏127.0.0.1 ו־50505), כמו שהמפרט מתיר.
+
+## שלב C3: בסיס הנתונים
+
+**מה נבנה:**
+- **מודלים** (‏SQLAlchemy 2.0, בתיקייה `models/`): ‏`User` (‏users), ‏`UserSession` (‏sessions, ‏`models/session.py`), ‏`Job` (‏jobs) ו־`Command` (‏commands).
+  - הם תואמים בדיוק לסעיף ג3: הטיפוסים, המפתחות הראשיים, המפתחות הזרים, ‏UNIQUE על `username_hash`, ‏CHECK עם שמות (למשל `ck_jobs_status`), וברירות מחדל גם ב־Python (‏`default=`) וגם ב־SQL (‏`server_default`).
+  - קראנו למחלקה `UserSession` ולא `Session`, כדי לא להתבלבל עם `Session` של SQLAlchemy.
+  - ‏`Integer` ו־`String` מיובאים מ־`sqlalchemy`.
+  - `models/__init__.py` מייבא את כל ארבעת המודלים במקום אחד, וכך `create_all` מכיר אותם.
+- **`common/db.py`, המחלקה `Database`:** המקום היחיד שבו נוצר engine. ‏`server.py`,‏ `admin_web.py` ו־`create_admin.py` כולם משתמשים בה.
+  - `connect_args={"timeout": 5}`: אם המסד נעול, מחכים עד 5 שניות במקום להיכשל מיד.
+  - `NullPool`: כל `session()` פותח חיבור חדש וסוגר אותו בסוף, ולכן חיבור לא עובר בין Threads אף פעם.
+  - `_on_connect` (אירוע `connect`): בכל חיבור חדש `PRAGMA foreign_keys = ON`, אחרת SQLite לא בודק מפתחות זרים. בנוסף `isolation_level = None`, שמכבה את ניהול הטרנזקציות האוטומטי של `sqlite3`.
+  - `_on_begin` (אירוע `begin`): אנחנו שולחים `BEGIN` בעצמנו. ב־`db.immediate()` נשלח `BEGIN IMMEDIATE`, ובכל מקום אחר `BEGIN` רגיל.
+  - `init_db`: מפעיל `PRAGMA journal_mode = WAL` פעם אחת, על חיבור גולמי מחוץ לטרנזקציה, ובודק שהתשובה היא `wal`. אחר כך `create_all`.
+
+**למה צריך את האירועים:** המודול `sqlite3` של Python לא פותח טרנזקציה לפני SELECT, אלא רק לפני UPDATE. בבדיקה `trace` ראינו בדיוק את זה, ב־SQL שבאמת נשלח ל־SQLite:
+- engine רגיל: `SELECT`, ואז `BEGIN`, ואז `UPDATE`. כלומר ה־SELECT רץ **מחוץ** לטרנזקציה, ושני לקוחות יכולים לקרוא את אותה משימה WAITING.
+- ה־engine שלנו: `BEGIN IMMEDIATE`, ואז `SELECT`, ואז `UPDATE`, ואז `COMMIT`. ‏`BEGIN IMMEDIATE` לוקח את נעילת הכתיבה עוד לפני הקריאה.
+
+**בדיקות (`tests/part_c_checks.py`):**
+- `ddl`: פלט CREATE TABLE של ארבע הטבלאות, זהה למפרט (‏VARCHAR במקום TEXT).
+- `pragmas`: ‏`foreign_keys=1`,‏ `journal_mode=wal`.
+- `begin_log` ו־`trace`: יומן ה־SQL מראה `BEGIN IMMEDIATE` לפני ה־SELECT.
+- `writers`: ‏Thread ראשון פותח `BEGIN IMMEDIATE`, עושה רק SELECT וישן 1.5 שניות. ‏Thread שני חיכה 1.59 שניות, עד שהראשון סיים.
+- `defaults`: ‏is_admin=0,‏ is_blocked=0,‏ task_type='md5',‏ status='WAITING',‏ attempts=0, ופקודה PENDING. גם מ־Python וגם מ־INSERT ב־SQL.
+- `rejections`: ‏10 מתוך 10 נדחו: סטטוס לא חוקי, ‏range_end < range_start, מפתח זר שלא קיים (session_id, ‏user_id ו־created_by), פקודה לא חוקית, ‏is_admin=2, אותו username_hash פעמיים, ו־target חסר.
+
+**תקלות אמיתיות (בבדיקות, לא בקוד):**
+1. הבדיקה של יומן ה־SQL נכשלה, כי השורה הראשונה הייתה `BEGIN (implicit)`. בדקנו ומצאנו שזו שורת יומן של SQLAlchemy, שלא נשלחת למסד. השורה שאחריה הייתה `BEGIN IMMEDIATE`. כדי לוודא, הוספנו את בדיקת `trace`, שמראה את ה־SQL האמיתי דרך `set_trace_callback`.
+2. בדיקת שני הכותבים נכשלה, ונראה כאילו השני לא חיכה (0.30 שניות). הסיבה: רשמנו את הזמן מיד אחרי `s.begin()`, אבל SQLAlchemy פותח את החיבור ושולח `BEGIN` רק בשאילתה הראשונה. אחרי שהזזנו את מדידת הזמן אחרי השאילתה, השני חיכה 1.59 שניות.

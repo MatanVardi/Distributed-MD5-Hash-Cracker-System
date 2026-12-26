@@ -1,5 +1,5 @@
-from sqlalchemy import REAL, CheckConstraint, text
-from sqlalchemy.orm import Integer, Mapped, String, mapped_column
+from sqlalchemy import REAL, CheckConstraint, Integer, String, text
+from sqlalchemy.orm import Mapped, mapped_column
 
 from common.base import Base
 
