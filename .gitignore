@@ -33,3 +33,14 @@ htmlcov/
 # Ignore local workspace settings (let team members use their own settings)
 .vscode/
 .idea/
+
+# --- Logs & Databases ---
+logs/
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+
+# --- Assignment files ---
+*.html
